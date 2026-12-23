@@ -590,31 +590,61 @@ async function handleImg(env, url) {
 
   const key = new Request(C + '/img?u=' + encodeURIComponent(target.href));
   const hit = await matchQuiet(key);
-  if (hit) return hit;
+  if (hit) {
+    const at = Number(hit.headers.get('X-Fetched-At')) || 0;
+    if (Date.now() - at < 604800000) return hit;  /* фото не меняются — держим неделю */
+  }
 
   /* пробы: как указано, затем https-версия — страница на https не грузит
      http-картинки, это самая частая причина «фото не открылось» */
   const urls = [target.href];
   if (target.protocol === 'http:') urls.push('https://' + target.host + target.pathname + target.search);
 
+  /* CDN поставщика часто отдаёт 403 без заголовка Referer и без
+     браузерного User-Agent — пробуем оба, затем запасные варианты */
+  const UAS = [
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
+    'Mozilla/5.0'
+  ];
+  const IMG_EXT = /\.(jpe?g|png|webp|gif|svg|avif|bmp)(\?|#|$)/i;
+
   let res = null;
   let lastErr = '';
-  for (let i = 0; i < urls.length && !res; i++) {
-    try {
-      const r = await timedFetch(urls[i], {
-        headers: { 'Accept': 'image/*', 'User-Agent': 'Mozilla/5.0' }
-      }, IMG_TIMEOUT);
-      const ct = r.headers.get('Content-Type') || '';
-      if (r.ok && ct.indexOf('image/') === 0) res = r;
-      else lastErr = 'статус ' + r.status + ' · ' + (ct || 'без типа').slice(0, 40);
-    } catch (e) { lastErr = String((e && e.message) || e); }
+  for (let ui = 0; ui < urls.length && !res; ui++) {
+    const u = urls[ui];
+    let ref = '';
+    try { ref = new URL(u).origin + '/'; } catch (e) { }
+    for (let ka = 0; ka < UAS.length && !res; ka++) {
+      try {
+        const r = await timedFetch(u, {
+          headers: {
+            'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+            'Accept-Language': 'ru-RU,ru;q=0.9',
+            'User-Agent': UAS[ka],
+            'Referer': ref
+          }
+        }, IMG_TIMEOUT);
+        const ct = (r.headers.get('Content-Type') || '').toLowerCase().split(';')[0].trim();
+        /* часть CDN отдаёт картинку без типа — тогда верим расширению адреса */
+        const looksImage = ct.indexOf('image/') === 0 ||
+          ((ct === '' || ct === 'application/octet-stream' || ct === 'binary/octet-stream') &&
+           IMG_EXT.test(u));
+        if (r.ok && looksImage) res = r;
+        else lastErr = 'статус ' + r.status + ' · ' + (ct || 'без типа').slice(0, 40);
+      } catch (e) { lastErr = String((e && e.message) || e); }
+    }
   }
   if (!res) return new Response('картинка недоступна: ' + lastErr, { status: 502 });
 
-  const ct = res.headers.get('Content-Type') || 'image/jpeg';
+  const ctOut = res.headers.get('Content-Type') || 'image/jpeg';
   const out = new Response(res.body, {
     status: 200,
-    headers: { 'Content-Type': ct, 'Cache-Control': 'public, max-age=86400' }
+    headers: {
+      'Content-Type': ctOut,
+      'Cache-Control': 'public, max-age=604800',
+      'X-Fetched-At': String(Date.now())
+    }
   });
   caches.default.put(key, out.clone()).catch(function () { });
   return out;
