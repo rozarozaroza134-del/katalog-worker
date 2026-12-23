@@ -572,25 +572,6 @@ async function catalogPage(env, cors, url) {
 
 /* ---------- прокси картинок ---------- */
 
-function imgAllow(env) {
-  const list = String(env.IMG_ALLOW || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
-  try { list.push(new URL(base(env)).hostname); } catch (e) { }
-  try { list.push(new URL(catalogBase(env)).hostname); } catch (e) { }
-  /* картинки товаров по документации лежат на rkcdn.ru */
-  if (list.indexOf('rkcdn.ru') === -1) list.push('rkcdn.ru');
-  return list;
-}
-
-/* поддомены разрешённых хостов тоже свои (img.rkcdn.ru и т.п.) */
-function imgHostAllowed(list, host) {
-  const h = String(host || '').toLowerCase();
-  for (let i = 0; i < list.length; i++) {
-    const d = String(list[i]).toLowerCase().replace(/\/+$/, '');
-    if (d && (h === d || h.slice(-(d.length + 1)) === '.' + d)) return true;
-  }
-  return false;
-}
-
 async function handleImg(env, url) {
   const raw = url.searchParams.get('u') || '';
   if (!raw) return new Response('нет параметра u', { status: 400 });
@@ -600,7 +581,12 @@ async function handleImg(env, url) {
     target = /^https?:\/\//i.test(raw) ? new URL(raw) : new URL(raw, catalogBase(env));
   } catch (e) { return new Response('битый адрес', { status: 400 }); }
   if (target.protocol !== 'https:' && target.protocol !== 'http:') return new Response('неподдерживаемый протокол', { status: 400 });
-  if (!imgHostAllowed(imgAllow(env), target.hostname)) return new Response('домен не входит в IMG_ALLOW', { status: 403 });
+  /* фото товаров живут на разных CDN поставщика — жёсткий список доменов
+     оставлял половину товара без изображений (в частности, кондиционеры).
+     Открываем любой внешний хост, кроме локальных адресов */
+  if (!target.hostname || /^(localhost|127\.|0\.|169\.254\.|\[?::1)/i.test(target.hostname)) {
+    return new Response('недопустимый хост', { status: 403 });
+  }
 
   const key = new Request(C + '/img?u=' + encodeURIComponent(target.href));
   const hit = await matchQuiet(key);
@@ -635,220 +621,6 @@ async function handleImg(env, url) {
 }
 
 /* ---------- диагностика: /probe — перебор возможных путей API ---------- */
-
-/* Раунд 6: раунд 5 закрыл гипотезу "API живёт на другом домене" — все
-   кандидаты либо отдают тот же ответ, либо чужие сервисы (api.rusklimat.ru —
-   Hologram, api.rusklimat.com — битый SSL). Учётка везде отклоняется.
-   Остаётся нетронутый источник — сам сайт портала: главная, robots.txt,
-   страницы документации и список его скриптов. Ищем там реальные пути API
-   и ссылки на документацию, чтобы не гадать, а вызывать то, что работает. */
-async function probeRound6(env, cors) {
-  const out = { token: '', hosts: [], pages: [] };
-
-  /* декодируем наш токен — покажем срок его действия вместо догадок */
-  const manual = String(env.B2B_TOKEN || '').trim();
-  if (manual) {
-    try {
-      const p = JSON.parse(atob(manual.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
-      out.token = {
-        guid: p.guid || '',
-        exp: typeof p.exp === 'number' ? new Date(p.exp * 1000).toISOString() : 'нет'
-      };
-    } catch (e) { out.token = 'не декодируется'; }
-  } else { out.token = 'нет'; }
-
-  async function grab(origin, path) {
-    try {
-      const r = await timedFetch(origin + path, {
-        headers: { 'User-Agent': UA, 'Accept': 'text/html,application/xml,text/plain,*/*' }
-      }, 7000);
-      const t = await r.text();
-      return { s: r.status, t: t };
-    } catch (e) {
-      return { s: 0, t: '', err: String((e && e.message) || e) };
-    }
-  }
-
-  function uniq(a) {
-    const o = [];
-    a.forEach(function (x) { if (x && o.indexOf(x) === -1) o.push(x); });
-    return o;
-  }
-
-  const hosts = ['https://tyumen.b2b.rusklimat.com', 'https://b2b.rusklimat.com'];
-
-  for (let hi = 0; hi < hosts.length; hi++) {
-    const host = hosts[hi];
-    const rec = { host: host.replace('https://', '') };
-
-    const home = await grab(host, '/');
-    rec.homeStatus = home.s;
-    if (home.s === 200 && home.t) {
-      const html = home.t;
-      const tm = html.match(/<title>([^<]*)<\/title>/i);
-      rec.title = tm ? tm[1].replace(/\s+/g, ' ').trim().slice(0, 90) : '';
-
-      /* упоминания путей /api/... в разметке и инлайн-скриптах главной */
-      rec.apiPaths = uniq(html.match(/\/api\/[A-Za-z0-9_.\-\/]+/g) || []).slice(0, 25);
-
-      /* ссылки на документацию / справку / api */
-      const links = [];
-      const re = /(?:href|src)\s*=\s*["']([^"']+)["']/gi;
-      let mm;
-      while ((mm = re.exec(html)) !== null && links.length < 40) {
-        if (/api|doc|swagger|help|manual|spravk/i.test(mm[1])) links.push(mm[1]);
-      }
-      rec.docLinks = uniq(links).slice(0, 20);
-
-      /* подключённые скрипты — в них могут лежать вызовы API */
-      const scripts = [];
-      const re2 = /<script[^>]+src\s*=\s*["']([^"']+)["']/gi;
-      let ms;
-      while ((ms = re2.exec(html)) !== null && scripts.length < 20) scripts.push(ms[1]);
-      rec.scripts = uniq(scripts);
-
-      /* фрагменты вокруг "API" — где на сайте о нём говорится */
-      const sn = [];
-      let idx = 0;
-      while (sn.length < 6) {
-        idx = html.indexOf('API', idx);
-        if (idx === -1) break;
-        sn.push(html.slice(Math.max(0, idx - 70), idx + 110).replace(/\s+/g, ' '));
-        idx += 3;
-      }
-      rec.apiSnippets = sn;
-    } else {
-      rec.homeNote = home.err || ('статус ' + home.s);
-    }
-
-    const rb = await grab(host, '/robots.txt');
-    rec.robots = rb.s === 200 ? rb.t.replace(/\s+/g, ' ').trim().slice(0, 400) : 'статус ' + rb.s;
-
-    out.hosts.push(rec);
-  }
-
-  /* кандидаты страниц документации на главном шлюзе */
-  const cand = ['/docs/', '/documentation/', '/api/docs/', '/help/', '/personal/api/', '/api/documentation/'];
-  for (let ci = 0; ci < cand.length; ci++) {
-    const r = await grab('https://b2b.rusklimat.com', cand[ci]);
-    const t = r.t ? r.t.match(/<title>([^<]*)<\/title>/i) : null;
-    out.pages.push({
-      p: cand[ci],
-      s: r.s,
-      title: t ? t[1].replace(/\s+/g, ' ').trim().slice(0, 70)
-              : (r.t ? r.t.replace(/\s+/g, ' ').trim().slice(0, 90) : (r.err || ''))
-    });
-  }
-
-  return json(out, 200, cors);
-}
-
-/* Раунд 7: раунд 6 нашёл два факта — robots.txt главного шлюза запрещает
-   индексацию /api (директория существует, но скрыта от поиска), а на /help/
-   живёт «Справочный центр РУСКЛИМАТ для Бизнеса». Страницы /docs/ и
-   /documentation/ отдают 404. Ищем документацию API внутри справочного
-   центра: вытаскиваем ссылки, фильтруем по теме API/интеграций, затем
-   читаем сами статьи в поисках точных путей запросов. */
-async function probeRound7(env, cors) {
-  const out = { found: [], candidates: [], textHits: [] };
-
-  function uniq(a) {
-    const o = [];
-    a.forEach(function (x) { if (x && o.indexOf(x) === -1) o.push(x); });
-    return o;
-  }
-
-  async function grab(origin, path, referer) {
-    try {
-      const h = { 'User-Agent': UA, 'Accept': 'text/html,application/json,text/plain,*/*' };
-      if (referer) h['Referer'] = referer;
-      const r = await timedFetch(origin + path, { headers: h }, 7000);
-      return { s: r.status, t: await r.text() };
-    } catch (e) {
-      return { s: 0, t: '', err: String((e && e.message) || e) };
-    }
-  }
-
-  const ORIGIN = 'https://b2b.rusklimat.com';
-
-  /* 1. сама главная справочного центра */
-  const help = await grab(ORIGIN, '/help/');
-  out.helpStatus = help.s;
-  if (help.t) {
-    const tm = help.t.match(/<title>([^<]*)<\/title>/i);
-    out.helpTitle = tm ? tm[1].replace(/\s+/g, ' ').trim().slice(0, 90) : '';
-
-    /* все ссылки справочного центра — ищем про API/интеграции/выгрузку */
-    const links = [];
-    const re = /(?:href|src)\s*=\s*["']([^"']+)["']/gi;
-    let m;
-    while ((m = re.exec(help.t)) !== null && links.length < 120) links.push(m[1]);
-    const uniqL = uniq(links);
-    out.helpLinks = uniqL.filter(function (l) {
-      return /api|requestkey|интеграц|выгруз|1c|1с|webhook|парс|каталог.*товар|документац/i.test(l);
-    }).slice(0, 15);
-    out.helpLinksSample = uniqL.slice(0, 25);
-
-    /* платформа справочного центра — по скриптам и формам */
-    out.helpScripts = uniq((help.t.match(/<script[^>]+src\s*=\s*["']([^"']+)["']/gi) || [])
-      .map(function (s) { return (s.match(/["']([^"']+)["']/) || [])[1] || ''; })
-      .filter(function (s) { return s && !/bitrix|jquery/i.test(s); })).slice(0, 10);
-
-    /* фрагменты текста вокруг «API» на странице справки */
-    const sn = [];
-    let idx = 0;
-    while (sn.length < 8) {
-      idx = help.t.indexOf('API', idx);
-      if (idx === -1) break;
-      sn.push(help.t.slice(Math.max(0, idx - 90), idx + 140).replace(/\s+/g, ' '));
-      idx += 3;
-    }
-    out.textHits = sn;
-  }
-
-  /* 2. поиск по справочному центру — разные форматы URL поиска */
-  const searches = ['/help/search/?q=API', '/help/?q=API', '/help/?search=API',
-                    '/help/search/api/'];
-  for (let i = 0; i < searches.length; i++) {
-    const r = await grab(ORIGIN, searches[i], ORIGIN + '/help/');
-    const title = r.t ? ((r.t.match(/<title>([^<]*)<\/title>/i) || [])[1] || '') : '';
-    const snip = r.t ? r.t.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 260) : '';
-    out.candidates.push({ p: searches[i], s: r.s, title: title.trim().slice(0, 70), body: snip });
-    /* из выдачи поиска вытаскиваем ссылки на статьи */
-    if (r.s === 200 && r.t) {
-      const hl = [];
-      const re2 = /href\s*=\s*["']([^"']+)["']/gi;
-      let mm;
-      while ((mm = re2.exec(r.t)) !== null && hl.length < 60) hl.push(mm[1]);
-      const art = uniq(hl).filter(function (l) {
-        return /\/help\//.test(l) && /api|requestkey|интеграц|выгруз|token|jwt/i.test(l);
-      });
-      art.forEach(function (l) { if (out.found.indexOf(l) === -1) out.found.push(l); });
-    }
-  }
-
-  /* 3. читаем до 4 найденных статей — ищем в них точные пути запросов */
-  for (let f = 0; f < out.found.length && f < 4; f++) {
-    const u = out.found[f];
-    const path = u.indexOf('http') === 0 ? u.replace(/^https?:\/\/[^/]+/, '') : u;
-    const r = await grab(ORIGIN, path, ORIGIN + '/help/');
-    const apiIdx = [];
-    if (r.t) {
-      const re3 = /\/api\/[A-Za-z0-9_.\-\/]+/g;
-      let mm2;
-      while ((mm2 = re3.exec(r.t)) !== null && apiIdx.length < 20) apiIdx.push(mm2[0]);
-      const curl = [];
-      const re4 = /(?:curl|GET |POST |Authorization|Bearer)[^<]{0,120}/gi;
-      let mc;
-      while ((mc = re4.exec(r.t)) !== null && curl.length < 6) curl.push(mc[0].replace(/\s+/g, ' '));
-      out.found[f] = { url: u, s: r.s, apiPaths: uniq(apiIdx), curls: curl };
-    } else {
-      out.found[f] = { url: u, s: r.s, err: r.err || '' };
-    }
-  }
-
-  return json(out, 200, cors);
-}
 
 /* Сквозная проверка по документации: requestKey → категории → товары,
    всё на правильном хосте internet-partner.rusklimat.com */
@@ -893,108 +665,39 @@ async function probeEndpoint(env, cors) {
     await step('products p1', '/api/v1/InternetPartner/' + pid + '/products/' + key + '/?pageSize=3&page=1', 'POST',
       JSON.stringify({ columns: ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'pictures', 'remains'], sort: { nsCode: 'asc' } }));
   }
-  return json(out, 200, cors);
-}
 
-/* eslint-disable no-unused-vars */
-async function probeLegacy(env, cors) {
-  const pid = env.PARTNER_ID || '50d51c50-de7e-4da8-99a6-ef17104b0888';
-  const origins = [];
-  const pushO = function (v) {
-    try { const o = new URL(v).origin; if (origins.indexOf(o) === -1) origins.push(o); } catch (e) { }
-  };
-  pushO(base(env));
-  pushO(String(env.AUTH_HOST || '').trim() || 'https://b2b.rusklimat.com');
-  pushO('https://api.b2b.rusklimat.com');
-
-  let token = '';
-  try { token = (await bestToken(env)).token; } catch (e) { }
-
-  /* Раунд 3: раунд 2 показал, что API-роутер отвечает на НИЖНИЙ регистр
-     контроллера (internetpartner) сообщением "Метод API не найден" — значит,
-     контроллер найден, а имя метода/формат другое. Ищем имя метода.
-     Один хост — чтобы не упереться в лимит подзапросов Workers (50). */
-  const P = '/api/v1/internetpartner/' + pid + '/';
-  const lg = String(env.B2B_LOGIN || '').trim();
-  const pw = String(env.B2B_PASSWORD || '').trim();
-  const authBody = JSON.stringify({ login: lg, password: pw });
-
-  /* Раунд 4: раунд 3 показал, что роутер /api/v1/ отвечает одинаковой
-     заглушкой «Метод API не найден» на ЛЮБОЙ путь — перебор адресов
-     исчерпан. Проверяем две другие гипотезы:
-     (а) документационный метод auth/jwt с логином/паролью — если он
-         отвечает токеном, документация рабочая и отличается только requestKey;
-     (б) формат передачи route: query-параметр, точечная нотация, тело POST —
-         ошибка приходит в поле "route", значит роутер читает маршрут откуда-то
-         ещё, а не только из пути. */
-  /* Раунд 5: раунд 4 показал, что POST /api/v1/auth/jwt/ на региональном
-     домене живой ("Invalid user/password") — формат документации верный,
-     отклоняется учётка. Проверяем: (а) ту же учётку на главном шлюзе
-     b2b.rusklimat.com и кандидатах API-доменов; (б) сам requestKey на этих
-     доменах — вдруг API живёт на отдельном сервере. Один хост основным
-     потоком не считаем: всего ~14 подзапросов, лимит 50 не заденет. */
-  const altHosts = [
-    base(env),
-    'https://b2b.rusklimat.com',
-    'https://api.b2b.rusklimat.com',
-    'https://api.rusklimat.com',
-    'https://api.rusklimat.ru'
-  ];
-  const specs = [];
-  altHosts.forEach(function (o) {
-    const isBase = o === base(env);
-    /* авторизация: только на трёх основных доменах — на кандидатах DNS может не отвечать */
-    if (o.indexOf('rusklimat.com') !== -1) {
-      specs.push({ o: o, p: '/api/v1/auth/jwt/', m: 'POST', b: authBody, mask: true });
-    }
-    /* requestKey в документационном виде на каждом домене */
-    specs.push({ o: o, p: '/api/v1/InternetPartner/' + pid + '/requestKey/', m: 'GET' });
-    if (isBase) {
-      /* базовые варианты на основном домене — без них раунд 5 слабее раунда 4 */
-      specs.push({ o: o, p: '/api/v1/auth/jwt', m: 'POST', b: authBody, mask: true });
-      specs.push({ o: o, p: P + 'requestkey/', m: 'GET' });
-    }
-  });
-
-  const jobs = specs.map(function (s) {
-    return { origin: s.o, path: s.p, method: s.m, body: s.b, mask: s.mask };
-  });
-
-  const results = [];
-  const CHUNK = 6;
-  for (let i = 0; i < jobs.length; i += CHUNK) {
-    const batch = jobs.slice(i, i + CHUNK);
-    const out = await Promise.all(batch.map(function (j) {
-      const opts = {
-        method: j.method,
-        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': UA }
-      };
-      if (j.method === 'POST') opts.body = j.body || '{}';
-      if (token) opts.headers['Authorization'] = 'Bearer ' + token;
-      return timedFetch(j.origin + j.path, opts, 5000).then(function (r) {
-        return r.text().then(function (t) {
-          let body = t.replace(/\s+/g, ' ').slice(0, 400);
-          /* ответы авторизации маскируем: в чат не утекает ни токен, ни пароль */
-          if (j.mask) {
-            const tm = t.match(/"(?:jwtToken|accessToken|token)"\s*:\s*"([A-Za-z0-9._-]{20,})"/);
-            body = tm ? ('ТОКЕН ПОЛУЧЕН (' + tm[1].length + ' симв.)') : body;
-          }
-          return {
-            m: j.method,
-            origin: j.origin.replace('https://', ''),
-            path: j.path,
-            s: r.status,
-            ct: (r.headers.get('Content-Type') || '').slice(0, 30),
-            body: body
-          };
+  /* документация API: ищем описание метода товаров — если там есть серверный
+     фильтр или поиск, индекс строить вообще не придётся (станет мгновенно) */
+  out.swagger = {};
+  const docs = ['/swagger/v1/swagger.json', '/swagger.json', '/openapi.json'];
+  for (let di = 0; di < docs.length && !Object.keys(out.swagger).length; di++) {
+    try {
+      const dr = await timedFetch(cat + docs[di], {
+        headers: { 'Accept': 'application/json', 'User-Agent': UA }
+      }, 7000);
+      if (!dr.ok) continue;
+      const ddoc = JSON.parse(await dr.text());
+      const paths = (ddoc && ddoc.paths) || {};
+      Object.keys(paths).forEach(function (p) {
+        if (!/products/i.test(p)) return;
+        const rec = { query: [], body: [] };
+        Object.keys(paths[p]).forEach(function (m) {
+          const op = paths[p][m];
+          (op.parameters || []).forEach(function (x) { if (x && x.name) rec.query.push(x.name); });
+          try {
+            const sch = op.requestBody.content['application/json'].schema;
+            const ref = sch && sch.$ref ? sch.$ref.split('/').pop() : '';
+            const props = (ref && ddoc.components && ddoc.components.schemas &&
+              ddoc.components.schemas[ref] && ddoc.components.schemas[ref].properties) ||
+              sch.properties || {};
+            Object.keys(props).forEach(function (k) { rec.body.push(k); });
+          } catch (e) { }
         });
-      }, function (e) {
-        return { m: j.method, origin: j.origin.replace('https://', ''), path: j.path, s: 0, body: String((e && e.message) || e) };
+        out.swagger[p] = rec;
       });
-    }));
-    results.push.apply(results, out);
+    } catch (e) { }
   }
-  return json({ token: token ? 'есть' : 'нет', results: results }, 200, cors);
+  return json(out, 200, cors);
 }
 
 /* ---------- серверный поиск по всему прайсу ---------- */
@@ -1004,9 +707,15 @@ async function probeLegacy(env, cors) {
    в фоне — каждый /catalog и /search добавляет следующие страницы, пока не
    соберёт весь прайс; после CACHE_TTL индекс перестраивается, чтобы цены
    и остатки не устаревали. */
-const IDX_CHUNK = 4000;      /* позиций в одном чанке индекса */
-const IDX_BUDGET = 10;       /* страниц прайса за один вызов — запас до лимита подзапросов */
-let idxPageSz = 200;         /* размер страницы индекса (падает до 50, если 200 отклонён) */
+const IDX_CHUNK = 2000;      /* позиций в одном чанке: меньше чанк — первые
+                                совпадения находятся на 10-й странице прайса,
+                                а не на 20-й */
+const IDX_BUDGET = 4;        /* страниц прайса за один вызов поиска: главный
+                                вклад в таймаут — дочитывание индекса, держим
+                                вызов быстрым, догрузка идёт фоном */
+let idxPageSz = 500;         /* размер страницы индекса: крупнее — меньше запросов
+                                на весь прайс (58 530 позиций ≈ 118 страниц по 500);
+                                если поставщик урезает или отклоняет, падает до 200 и 50 */
 let idxBuf = [];             /* хвост индекса, ещё не собранный в чанк */
 let idxBufPages = 0;
 let idxBusy = false;
@@ -1131,7 +840,7 @@ async function buildIndex(env, budget) {
         /* поставщик не ответил — на первом шаге пробуем документационными
            50, дальше просто откладываем догрузку до следующего запроса */
         if (st.donePages === 0 && idxBufPages === 0 && idxPageSz !== 50) {
-          idxPageSz = 50;
+          idxPageSz = idxPageSz === 500 ? 200 : 50;
           continue;
         }
         break;
@@ -1224,7 +933,9 @@ async function searchEndpoint(env, cors, url) {
   if (acc && (!Array.isArray(acc.slice) || typeof acc.matched !== 'number' ||
               typeof acc.processed !== 'number' || !acc.brandMap)) acc = null;
 
-  const st = await buildIndex(env, IDX_BUDGET);
+  /* состояние индекса читаем как есть: дочитывание идёт в фоне через
+     waitUntil, поэтому ответ не ждёт страниц прайса и уходит сразу */
+  const st = await idxState();
 
   const offset = (page - 1) * size;
   /* накопленный прогресс прошлых вызовов: холодный изолят разбирает индекс
@@ -1239,7 +950,7 @@ async function searchEndpoint(env, cors, url) {
   const priceOf = function (v) {
     if (typeof v === 'number') return v;
     const n = parseFloat(String(v === undefined || v === null ? '' : v)
-      .replace(/\s|\u00a0/g, '').replace(',', '.'));
+      .replace(/\s| /g, '').replace(',', '.'));
     return isNaN(n) ? 0 : n;
   };
 
@@ -1354,7 +1065,13 @@ export default {
       if (url.pathname === '/') return json({ service: 'katalog-worker', status: 'ok' }, 200, cors);
       if (url.pathname === '/img') return handleImg(env, url);
       if (url.pathname === '/probe') return probeEndpoint(env, cors);
-      if (url.pathname === '/search') return searchEndpoint(env, cors, url);
+      if (url.pathname === '/search') {
+        /* индекс достраивается в фоне: сам ответ на поиск приходит сразу,
+           а не через полминуты ожидания страниц прайса — именно это
+           давало P99 длительности запроса около 39 секунд */
+        if (ctx && ctx.waitUntil) ctx.waitUntil(buildIndex(env, 4).catch(function () { }));
+        return searchEndpoint(env, cors, url);
+      }
       if (url.pathname === '/catalog') {
         /* фоном дочитываем прайс для серверного индекса — поиск становится
            доступнее с каждым открытием каталога */
