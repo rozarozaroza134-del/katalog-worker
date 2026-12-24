@@ -131,6 +131,7 @@ function fromCache(res, cors, tag) {
     status: res.status,
     headers: withCors({
       'Content-Type': res.headers.get('Content-Type') || 'application/json',
+      'Cache-Control': res.headers.get('Cache-Control') || 'public, max-age=30, stale-while-revalidate=600',
       'X-Cache': tag
     }, cors)
   });
@@ -842,8 +843,8 @@ async function categoryMatches(env, token, cat) {
   /* готовый список id раздела кэшируется: в горячем пути не нужно
      ни перечитывать дерево, ни разбирать полторы тысячи категорий */
   const sk = new Request(C + '/__sec/' + encodeURIComponent(cat));
-  const sLife = Math.min(ttl, 900);   /* список id пересчитывается часто:
-                                         дерево категорий ещё дочитывается */
+  const sLife = Math.min(ttl, 1800);  /* список id пересчитывается не так часто:
+                                         дерево категорий дочитывается отдельно */
   const sh = await matchQuiet(sk);
   if (sh) {
     const at = Number(sh.headers.get('X-Fetched-At')) || 0;
@@ -897,6 +898,17 @@ async function categoryMatches(env, token, cat) {
    вместе со всем описанием товара */
 const PROD_COLS = ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'pictures', 'remains'];
 const PROD_COLS_LIGHT = ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'remains'];
+
+/* В отдачу идут три фото товара: остальные адреса — лишний трафик для
+   страницы, а галерея в карточке от трёх снимков не страдает */
+function trimPictures(items) {
+  if (!Array.isArray(items)) return items;
+  for (let i = 0; i < items.length; i++) {
+    const p = items[i];
+    if (p && Array.isArray(p.pictures) && p.pictures.length > 3) p.pictures = p.pictures.slice(0, 3);
+  }
+  return items;
+}
 
 /* Тело запроса товаров: сортировка по НС-коду по 58 тысячам строк у
    поставщика считается долго, и если она обрывает запрос, товары
@@ -1054,7 +1066,7 @@ async function refreshStaleCatalog(env, url, ck) {
     if (!prod.ok && useFilter) prod = await postProducts(env, token, key, page, size, null);
     if (!prod.ok) return;
     const d1 = {
-      data: prod.items,
+      data: trimPictures(prod.items),
       totalCount: prod.total || prod.items.length,
       pageSize: prod.items.length,
       page: page,
@@ -1099,9 +1111,11 @@ async function catalogPage(env, cors, url, ctx) {
   const ck = new Request(C + '/__cat/' + page + '/' + size + '/' + encodeURIComponent(cat));
 
   const hit = await matchQuiet(ck);
+  let stale = null;
   if (hit) {
     const at = Number(hit.headers.get('X-Fetched-At')) || 0;
     if (Date.now() - at < ttl * 1000) return withServedState(fromCache(hit, cors, 'HIT'), 'fresh', cors);
+    stale = hit;
     /* stale-while-revalidate: устаревший кэш отдаём сразу, обновление
        идёт в фоне через waitUntil — следующий запрос уже прочитает
        свежую версию. Страница видит X-Served-State: stale и запускает
@@ -1161,7 +1175,7 @@ async function catalogPage(env, cors, url, ctx) {
     }
 
     let d1 = {
-      data: prod.items,
+      data: trimPictures(prod.items),
       totalCount: prod.total || prod.items.length,
       pageSize: prod.items.length,
       page: page
@@ -1178,7 +1192,7 @@ async function catalogPage(env, cors, url, ctx) {
       if (p2.ok) {
         prod = p2;
         d1 = {
-          data: prod.items,
+          data: trimPictures(prod.items),
           totalCount: prod.total || prod.items.length,
           pageSize: prod.items.length,
           page: page
@@ -1198,7 +1212,7 @@ async function catalogPage(env, cors, url, ctx) {
         if (sc && sc.items.length) {
           fallback = true;
           d1 = {
-            data: sc.items,
+            data: trimPictures(sc.items),
             totalCount: sc.items.length,
             pageSize: sc.items.length,
             page: 1,
@@ -1242,6 +1256,7 @@ async function catalogPage(env, cors, url, ctx) {
       status: 200,
       headers: withCors({
         'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'public, max-age=30, stale-while-revalidate=600',
         'X-Cache': 'MISS',
         'X-Filtered': useFilter ? String(ids.length) : '0'
       }, cors)
@@ -1981,6 +1996,27 @@ async function searchEndpoint(env, cors, url) {
   });
 }
 
+/* ---------- подогрев кэшей по расписанию ---------- */
+
+/* Каталог открывается мгновенно, только если дерево категорий и список id
+   разделов уже прогреты. Разогреваем их по cron-расписанию — первый
+   посетитель не платит за чтение дерева и не ждёт холодный кэш */
+async function warmCaches(env) {
+  try {
+    const token = (await bestToken(env)).token;
+    await categoryTree(env, token);
+    const secs = ['ac', 'vent', 'heat'];
+    for (let i = 0; i < secs.length; i++) await categoryMatches(env, token, secs[i]);
+    const warmHost = 'https:' + '//warm.local';
+    for (let i = 0; i < secs.length; i++) {
+      const u = new URL(warmHost + '/catalog?page=1&size=50&cat=' + secs[i]);
+      await catalogPage(env, corsFor(env, ''), u, null);
+    }
+    /* индекс прайса нужен поиску: без него первый поиск идёт минуту */
+    await buildIndex(env, 6);
+  } catch (e) { }
+}
+
 /* ---------- точка входа ---------- */
 
 function configError(env, cors) {
@@ -2017,10 +2053,9 @@ export default {
       if (url.pathname === '/catalog') {
         /* разделы фильтрует сам поставщик (filter.categoryIds) — локальный
            индекс для них не нужен; он строится только при текстовом поиске,
-           см. ветку /search выше */
-        /* но индекс всё равно подогреваем в фоне на любом визите: без него
-           первый поиск по прайсу идёт минуту, с ним — сразу */
-        if (ctx && ctx.waitUntil) ctx.waitUntil(buildIndex(env, 4).catch(function () { }));
+           см. ветку /search выше.
+           Индекс здесь намеренно не подогреваем: каждый визит каталога
+           плодил бы ещё четыре запроса к поставщику и замедлял ответ */
         return catalogPage(env, cors, url, ctx);
       }
 
@@ -2040,5 +2075,12 @@ export default {
     } catch (e) {
       return json({ error: 'worker_error', message: String((e && e.message) || e) }, 500, cors);
     }
+  },
+
+  /* Крон-задача: держит кэши разделов и индекс прайса прогретыми,
+     поэтому каталог открывается мгновенно даже первым посетителем */
+  async scheduled(event, env, ctx) {
+    if (ctx && ctx.waitUntil) ctx.waitUntil(warmCaches(env));
+    else await warmCaches(env);
   }
 };
