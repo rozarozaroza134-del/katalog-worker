@@ -46,7 +46,7 @@ function corsFor(env, origin) {
   const h = {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, Accept',
-    'Access-Control-Expose-Headers': 'X-Cache, X-Upstream, X-Auth-Source',
+    'Access-Control-Expose-Headers': 'X-Cache, X-Upstream, X-Auth-Source, X-Served-State',
     'Access-Control-Max-Age': '86400',
     'Cross-Origin-Resource-Policy': 'cross-origin',
     'Vary': 'Origin'
@@ -598,8 +598,11 @@ async function proxyApi(request, env, cors, url) {
 /* Ключевые слова разделов — корни слов, а не словоформы: «кондицион»
    находит и «Кондиционеры», и «Кондиционирование». Один и тот же набор
    применяет воркер (ищет категории) и страница (ищет товары). */
+/* Ключевые слова разделов: для «ac» используем конкретные типы сплит-систем,
+   а не общий корень «кондицион» — иначе в раздел попадают фильтры, кронштейны,
+   нагреватели дренажа и прочие аксессуары. Набор совпадает с CATS на странице. */
 const CAT_STEMS = {
-  ac: ['кондицион', 'сплит', 'мультисплит', 'внешний блок', 'внутренний блок'],
+  ac: ['сплит-систем', 'сплит систем', 'сплитсистем', 'мульти сплит', 'канальный кондиционер', 'кассетный кондиционер', 'оконный кондиционер', 'центральный кондиционер', 'прецизионный кондиционер', 'мобильный кондиционер', 'напольно-потолочный кондиционер', 'бытовой кондиционер', 'внутренний блок', 'внешний блок'],
   vent: ['вентилятор', 'вытяжк', 'приточн', 'воздуховод', 'решетк', 'решётк', 'клапан', 'дефлектор', 'шумоглуш', 'компенсатор', 'конфузор', 'диффузор', 'увлажн', 'поворотн', 'тройник', 'переходник', 'адаптер', 'гибк'],
   heat: ['радиатор', 'конвектор', 'котел', 'котёл', 'теплый пол', 'тёплый пол', 'бойлер', 'обогрев', 'маслян', 'тепловентилятор', 'пушка', 'сушилк', 'полотенцесуш']
 };
@@ -1016,6 +1019,69 @@ async function scanSection(env, token, cat, size) {
   return { items: out };
 }
 
+/* stale-while-revalidate: фоновое обновление кэша и пометка состояния
+   ответа. Свежий кэш отдаётся сразу (X-Served-State: fresh), устаревший —
+   тоже сразу, но с пометкой stale и фоновым обновлением через waitUntil.
+   Параллельные запросы в течение 60 секунд ждут того же обновления —
+   флаг в кэше не даёт поставить одну и ту же работу в очередь дважды */
+function withServedState(res, state, cors) {
+  const h = new Headers(res.headers);
+  h.set('X-Served-State', state);
+  return new Response(res.body, { status: res.status, headers: h });
+}
+
+async function refreshStaleCatalog(env, url, ck) {
+  const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
+  const size = Math.min(200, Math.max(1, parseInt(url.searchParams.get('size') || '50', 10) || 50);
+  const cat = String(url.searchParams.get('cat') || '').trim().toLowerCase();
+  /* флаг в кэше: параллельные запросы в течение 60 секунд ждут того же
+     обновления — лишние запросы к поставщику не идут */
+  const flagKey = new Request(C + '/__refresh/' + ck.url);
+  const flag = await caches.default.match(flagKey);
+  if (flag) return;
+  await caches.default.put(flagKey, new Response('1', { headers: { 'Cache-Control': 'max-age=60' } }));
+  try {
+    const token = (await bestToken(env)).token;
+    let ids = [];
+    let useFilter = false;
+    if (cat) {
+      try { ids = (await categoryMatches(env, token, cat)).ids; } catch (e) { ids = []; }
+      useFilter = ids.length > 0;
+    }
+    const key = await requestKeyCached(env, token);
+    if (!key) return;
+    const prod = await postProducts(env, token, key, page, size, useFilter ? ids : null);
+    if (!prod.ok && useFilter) prod = await postProducts(env, token, key, page, size, null);
+    if (!prod.ok) return;
+    const d1 = {
+      data: prod.items,
+      totalCount: prod.total || prod.items.length,
+      pageSize: prod.items.length,
+      page: page,
+      filtered: useFilter,
+      cats: ids.length,
+      fallback: false,
+      filterInfo: { ids: ids.length, used: useFilter, fallback: false, note: '' },
+      productVariant: prod.variant || '',
+      productMs: prod.ms || 0
+    };
+    const text = JSON.stringify(d1);
+    await caches.default.put(ck, new Response(text, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'max-age=' + STALE_MAX,
+        'X-Fetched-At': String(Date.now())
+      }
+    }));
+  } catch (e) {
+    /* фон не должен ронять воркер: stale остаётся в кэше до следующего
+       запроса */
+  } finally {
+    try { await caches.default.delete(flagKey); } catch (e) { }
+  }
+}
+
 /* Серверная цепочка авторизация → requestKey → товары, отданная странице
    одним обычным GET: браузеру не нужен ни preflight, ни заголовок
    Authorization, ни знание срока жизни ключа. Параметр cat добавляет
@@ -1032,12 +1098,18 @@ async function catalogPage(env, cors, url, ctx) {
   const ttl = Number(env.CACHE_TTL) > 0 ? Number(env.CACHE_TTL) : 21600;
   const ck = new Request(C + '/__cat/' + page + '/' + size + '/' + encodeURIComponent(cat));
 
-  let stale = null;
   const hit = await matchQuiet(ck);
   if (hit) {
     const at = Number(hit.headers.get('X-Fetched-At')) || 0;
-    if (Date.now() - at < ttl * 1000) return fromCache(hit, cors, 'HIT');
-    stale = hit;
+    if (Date.now() - at < ttl * 1000) return withServedState(fromCache(hit, cors, 'HIT'), 'fresh', cors);
+    /* stale-while-revalidate: устаревший кэш отдаём сразу, обновление
+       идёт в фоне через waitUntil — следующий запрос уже прочитает
+       свежую версию. Страница видит X-Served-State: stale и запускает
+       опрос, чтобы получить свежие данные без перезагрузки */
+    if (ctx && ctx.waitUntil) {
+      ctx.waitUntil(refreshStaleCatalog(env, url, ck).catch(function () { }));
+    }
+    return withServedState(fromCache(hit, cors, 'STALE'), 'stale', cors);
   }
 
   let stage = 'авторизация';
@@ -1048,15 +1120,20 @@ async function catalogPage(env, cors, url, ctx) {
   try {
     const token = (await bestToken(env)).token;
 
-    if (cat) {
-      stage = 'фильтр раздела';
-      try { ids = (await categoryMatches(env, token, cat)).ids; } catch (e) { ids = []; }
-      useFilter = ids.length > 0;
-      catIdsFound = ids.length;
-    }
-
+    /* авторизация и подбор категорий идут параллельно: фильтр раздела
+       обычно читается из кэша, и тогда задержки нет; если кэш холодный,
+       чтение дерева занимает 5–10 секунд — столько экономим на холодном
+       визите, когда воркеру нужно собрать дерево категорий впервые */
+    stage = 'фильтр раздела';
+    const catP = cat
+      ? categoryMatches(env, token, cat).catch(function (e) { return { ids: [], names: [] }; })
+      : Promise.resolve({ ids: [], names: [] });
     stage = 'получение ключа';
-    let key = await requestKeyCached(env, token);
+    const keyP = requestKeyCached(env, token);
+    const [catRes, key] = await Promise.all([catP, keyP]);
+    ids = (catRes && catRes.ids) || [];
+    useFilter = ids.length > 0;
+    catIdsFound = ids.length;
     if (!key) throw new Error('не получен requestKey' + (keyNote ? ' — ' + keyNote : ''));
 
     stage = 'загрузка товаров';
@@ -1161,16 +1238,16 @@ async function catalogPage(env, cors, url, ctx) {
       }
     });
     caches.default.put(ck, stored.clone()).catch(function () { });
-    return new Response(out, {
+    return withServedState(new Response(out, {
       status: 200,
       headers: withCors({
         'Content-Type': 'application/json; charset=utf-8',
         'X-Cache': 'MISS',
         'X-Filtered': useFilter ? String(ids.length) : '0'
       }, cors)
-    });
+    }), 'fresh', cors);
   } catch (e) {
-    if (stale) return fromCache(stale, cors, 'STALE');
+    if (stale) return withServedState(fromCache(stale, cors, 'STALE'), 'rescue', cors);
     /* аварийный круг: отдаём общий прайс даже с ошибкой — каталог на
        странице лучше показать, чем уронить в 502. Один запрос, без
        фильтра и без чтения дерева категорий */
@@ -1202,13 +1279,13 @@ async function catalogPage(env, cors, url, ctx) {
           d.cats = 0;
           d.fallback = false;
           d.filterInfo = { ids: 0, used: false, fallback: false, note: 'резервный ответ: ' + stage };
-          return new Response(JSON.stringify(d), {
+          return withServedState(new Response(JSON.stringify(d), {
             status: 200,
             headers: withCors({
               'Content-Type': 'application/json; charset=utf-8',
               'X-Cache': 'RESCUE'
             }, cors)
-          });
+          }), 'rescue', cors);
         }
       }
     } catch (e2) { }
