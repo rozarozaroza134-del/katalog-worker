@@ -21,6 +21,10 @@
 const AUTH_PATH = '/api/v1/auth/jwt/';
 const UA = 'catalog-ip';   /* обязательный заголовок User-Agent по документации API */
 const SUP_TIMEOUT = 15000;   /* таймаут к поставщику, мс (клиент ждёт 25 сек) */
+const PROD_TIMEOUT = 15000;  /* один запрос товаров: дольше 15 сек ответ
+                                не ждём — сразу пробуем другой вариант тела */
+const PROD_BUDGET = 28000;   /* общий бюджет всех вариантов запроса товаров */
+const PROBE_TIMEOUT = 20000; /* диагностика: проверки идут параллельно */
 const IMG_TIMEOUT = 10000;
 const TOKEN_TTL = 600;       /* жизнь JWT в памяти воркера, сек */
 const KEY_TTL = 45;          /* requestKey живёт ~51 сек по документации (expire - requestKey) */
@@ -634,19 +638,22 @@ const CAT_MAX_IDS = 200;    /* сколько id категорий отдаём
    видах — с идентификатором партнёра и без него. Найденный путь
    запоминаем, чтобы дальше не тратить запросы на перебор */
 let catPathTpl = '';
+let catPathAt = 0;
+const CAT_PATH_TTL = 600000;   /* открытый путь проверяем раз в 10 минут:
+                                  маршрут у поставщика может измениться */
 
 async function fetchCatPage(env, token, key, qs) {
   const pid = env.PARTNER_ID || '50d51c50-de7e-4da8-99a6-ef17104b0888';
   const host = catalogBase(env);
   const tail = key + (qs || '');
-  const variants = catPathTpl === '#broken' ? []
-    : (catPathTpl ? [{ url: host + catPathTpl + tail, method: 'GET' }]
-      : [
-          { url: host + '/api/v1/InternetPartner/categories/' + tail, method: 'GET' },
-          { url: host + '/api/v1/InternetPartner/' + pid + '/categories/' + tail, method: 'GET' },
-          { url: host + '/api/v1/InternetPartner/categories/' + tail, method: 'POST', body: '{}' }
-        ]);
-  if (!variants.length) return null;
+  const known = catPathTpl && (Date.now() - catPathAt < CAT_PATH_TTL);
+  const variants = known
+    ? [{ url: host + catPathTpl + tail, method: 'GET' }]
+    : [
+        { url: host + '/api/v1/InternetPartner/categories/' + tail, method: 'GET' },
+        { url: host + '/api/v1/InternetPartner/' + pid + '/categories/' + tail, method: 'GET' },
+        { url: host + '/api/v1/InternetPartner/categories/' + tail, method: 'POST', body: '{}' }
+      ];
 
   for (let i = 0; i < variants.length; i++) {
     const v = variants[i];
@@ -670,16 +677,17 @@ async function fetchCatPage(env, token, key, qs) {
     let total = 0;
     if (d && typeof d.totalCount === 'number') total = d.totalCount;
     else if (dd && typeof dd.totalCount === 'number') total = dd.totalCount;
-    if (!catPathTpl) {
+    {
       let tpl = String(v.url).slice(host.length);
       const at = tpl.indexOf(tail);
-      catPathTpl = (at !== -1 ? tpl.slice(0, at) : tpl) || '#broken';
+      const found = at !== -1 ? tpl.slice(0, at) : tpl;
+      if (found && found.indexOf('?') === -1) { catPathTpl = found; catPathAt = Date.now(); }
     }
     return { items: Array.isArray(arr) ? arr : [], total: total };
   }
-  /* ни один путь не подошёл — больше не перебираем, а сразу сообщаем,
-     что дерево категорий недоступно */
-  if (!catPathTpl) catPathTpl = '#broken';
+  /* ни один путь не подошёл — сообщаем, что дерево категорий недоступно;
+     перебор возобновится через CAT_PATH_TTL */
+  catPathAt = Date.now();
   return null;
 }
 
@@ -711,9 +719,13 @@ async function loadCategoryTree(env, token) {
 
   /* 1. по одному запросу на способ постраничного чтения: если поставщик
         отдал всё дерево сразу (totalCount совпал с числом записей) —
-        чтение на этом закончено */
+        чтение на этом закончено. Общий бюджет чтения дерева — 25 секунд:
+        страница ждёт воркер меньше минуты, дольше ждать бессмысленно —
+        неполное дерево дочитается следующим запросом */
+  const deadline = Date.now() + 25000;
   const cand = [];
   for (let si = 0; si < CAT_STYLES.length; si++) {
+    if (Date.now() > deadline) break;
     const st = CAT_STYLES[si];
     const r = await fetchCatPage(env, token, key, st.q(1, st.size));
     if (!r || !r.items.length) continue;
@@ -751,6 +763,7 @@ async function loadCategoryTree(env, token) {
     push(c.items);
     for (let p = 2; budget > 0; p++) {
       if (total && all.length >= total) break;
+      if (Date.now() > deadline) break;
       let r = await fetchCatPage(env, token, key, c.st.q(p, c.st.size));
       budget -= 1;
       if (!r) {
@@ -877,35 +890,91 @@ async function categoryMatches(env, token, cat) {
   return { ids: ids, names: names };
 }
 
-/* один запрос страницы прайса у поставщика — общий помощник для разделов
-   и для подбора товаров по названиям */
-async function postProducts(env, token, key, page, size, filterIds) {
+/* Наборы колонок: с фотографиями тяжелее всего — поставщик отдаёт их
+   вместе со всем описанием товара */
+const PROD_COLS = ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'pictures', 'remains'];
+const PROD_COLS_LIGHT = ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'remains'];
+
+/* Тело запроса товаров: сортировка по НС-коду по 58 тысячам строк у
+   поставщика считается долго, и если она обрывает запрос, товары
+   забираем без неё */
+function prodBody(columns, withSort, filterIds) {
+  const b = { columns: columns };
+  if (withSort) b.sort = { nsCode: 'asc' };
+  if (filterIds && filterIds.length) b.filter = { categoryIds: filterIds };
+  return b;
+}
+
+/* один запрос страницы прайса у поставщика — общий помощник для разделов,
+   для подбора по названиям и для построения индекса. Варианты тела
+   перебираются по очереди: первый ответ с данными и есть рабочий */
+async function postProducts(env, token, key, page, size, filterIds, opts) {
   const pid = env.PARTNER_ID || '50d51c50-de7e-4da8-99a6-ef17104b0888';
-  const body = {
-    columns: ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'pictures', 'remains'],
-    sort: { nsCode: 'asc' }
-  };
-  if (filterIds && filterIds.length) body.filter = { categoryIds: filterIds };
-  const r = await timedFetch(catalogBase(env) + '/api/v1/InternetPartner/' + pid +
-    '/products/' + key + '/?pageSize=' + size + '&page=' + page, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'User-Agent': UA,
-        'Authorization': 'Bearer ' + token
-      },
-      body: JSON.stringify(body)
-    }, SUP_TIMEOUT);
-  if (!r.ok) throw new Error('поставщик ответил HTTP ' + r.status);
-  const d = JSON.parse(await r.text());
-  if (d && typeof d.code === 'number' && d.code !== 200) throw new Error('поставщик вернул code ' + d.code);
-  const dd = (d && d.data) || d;
-  const arr = Array.isArray(dd) ? dd : ((dd && (dd.items || dd.products || dd.list || dd.rows)) || []);
-  let total = 0;
-  if (d && typeof d.totalCount === 'number') total = d.totalCount;
-  else if (dd && typeof dd.totalCount === 'number') total = dd.totalCount;
-  return { items: Array.isArray(arr) ? arr : [], total: total };
+  const timeout = (opts && opts.timeout) || PROD_TIMEOUT;
+  const budget = (opts && opts.budget) || PROD_BUDGET;
+  const deadline = Date.now() + budget;
+  const url = catalogBase(env) + '/api/v1/InternetPartner/' + pid +
+    '/products/' + key + '/?pageSize=' + size + '&page=' + page;
+  const variants = (opts && opts.variants) ? opts.variants : [
+    { label: 'полный набор, сортировка по НС-коду', body: prodBody(PROD_COLS, true, filterIds) },
+    { label: 'полный набор, без сортировки', body: prodBody(PROD_COLS, false, filterIds) },
+    { label: 'без фото, сортировка по НС-коду', body: prodBody(PROD_COLS_LIGHT, true, filterIds) },
+    { label: 'без фото, без сортировки', body: prodBody(PROD_COLS_LIGHT, false, filterIds) }
+  ];
+  const log = [];
+  for (let i = 0; i < variants.length; i++) {
+    if (i > 0 && Date.now() > deadline) {
+      log.push('лимит времени исчерпан');
+      break;
+    }
+    const v = variants[i];
+    const t0 = Date.now();
+    let r = null;
+    let err = '';
+    try {
+      r = await timedFetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+          'User-Agent': UA,
+          'Authorization': 'Bearer ' + token
+        },
+        body: JSON.stringify(v.body)
+      }, timeout);
+    } catch (e) { err = String((e && e.message) || e); }
+    const ms = Date.now() - t0;
+    if (!r) {
+      log.push(v.label + ' → нет ответа за ' + ms + ' мс (' + err.slice(0, 70) + ')');
+      continue;
+    }
+    const text = await r.text();
+    if (!r.ok) {
+      log.push(v.label + ' → HTTP ' + r.status + ' за ' + ms + ' мс: ' +
+        text.replace(/\s+/g, ' ').slice(0, 110));
+      continue;
+    }
+    let d = null;
+    try { d = JSON.parse(text); } catch (e) { }
+    if (d && typeof d.code === 'number' && d.code !== 200) {
+      log.push(v.label + ' → code ' + d.code + ' за ' + ms + ' мс');
+      continue;
+    }
+    const dd = (d && d.data) || d;
+    const arr = Array.isArray(dd) ? dd : ((dd && (dd.items || dd.products || dd.list || dd.rows)) || []);
+    let total = 0;
+    if (d && typeof d.totalCount === 'number') total = d.totalCount;
+    else if (dd && typeof dd.totalCount === 'number') total = dd.totalCount;
+    return {
+      ok: true,
+      items: Array.isArray(arr) ? arr : [],
+      total: total,
+      variant: v.label,
+      ms: ms,
+      log: log
+    };
+  }
+  return { ok: false, items: [], total: 0, log: log, err: log.join(' | ').slice(0, 700) };
 }
 
 /* запасной путь для раздела: фильтр по категориям недоступен — отбираем
@@ -922,11 +991,17 @@ async function scanSection(env, token, cat, size) {
   /* страницы прайса берём не подряд, а через равные интервалы: прайс
      отсортирован по НС-коду, и подряд идущие страницы содержат один тип
      оборудования — раздел в них может просто не встретиться */
-  const pages = [1, 15, 30, 45, 60, 80, 100, 115];
+  const pages = [1, 12, 24, 36, 48];
+  /* один вариант тела и жёсткий бюджет: запасной перебор не должен
+     съедать лимит подзапросов Cloudflare */
+  const scanVariants = [
+    { label: 'перебор: полный набор, без сортировки', body: prodBody(PROD_COLS, false, null) }
+  ];
   for (let pi = 0; pi < pages.length; pi++) {
     let r;
-    try { r = await postProducts(env, token, key, pages[pi], 50, null); }
+    try { r = await postProducts(env, token, key, pages[pi], 50, null, { variants: scanVariants, budget: 12000 }); }
     catch (e) { break; }
+    if (!r.ok) { if (/HTTP (401|403)/.test(r.log.join(' '))) break; continue; }
     if (!r.items.length) continue;
     for (let i = 0; i < r.items.length; i++) {
       const it = r.items[i];
@@ -985,82 +1060,53 @@ async function catalogPage(env, cors, url, ctx) {
     if (!key) throw new Error('не получен requestKey' + (keyNote ? ' — ' + keyNote : ''));
 
     stage = 'загрузка товаров';
-    const bodyOf = function (f) {
-      const b = {
-        columns: ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'pictures', 'remains'],
-        sort: { nsCode: 'asc' }
-      };
-      if (f) b.filter = { categoryIds: ids };
-      return JSON.stringify(b);
-    };
-    const send = function (sz, f) {
-      return timedFetch(catalogBase(env) + '/api/v1/InternetPartner/' + pid +
-        '/products/' + key + '/?pageSize=' + sz + '&page=' + page, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-            'User-Agent': UA,
-            'Authorization': 'Bearer ' + token
-          },
-          body: bodyOf(f)
-        }, SUP_TIMEOUT);
-    };
-
-    let res = await send(size, useFilter);
-    if (res.status === 401 || res.status === 403) {
-      /* ключ в пути мог истечь — берём свежий и повторяем один раз */
+    let prod = await postProducts(env, token, key, page, size, useFilter ? ids : null);
+    /* поставщик отклонил ключ — берём свежий и повторяем один раз */
+    if (!prod.ok && /HTTP (401|403)/.test(prod.log.join(' '))) {
       keyMem = { key: '', at: 0 };
       key = await requestKeyCached(env, token);
-      if (key) res = await send(size, useFilter);
+      if (key) prod = await postProducts(env, token, key, page, size, useFilter ? ids : null);
     }
     /* поставщик отклонил фильтр раздела — повторяем без него: страница
        сузит общий прайс ключевыми словами, как до перехода на фильтр */
-    if (useFilter && !res.ok) {
-      filterNote = 'поставщик отклонил фильтр раздела (HTTP ' + res.status + ')';
+    if (!prod.ok && useFilter) {
+      filterNote = 'поставщик отклонил фильтр раздела (' +
+        (prod.log.join(' | ').slice(-150) || 'нет данных') + ')';
       useFilter = false;
       ids = [];
-      res = await send(size, false);
+      prod = await postProducts(env, token, key, page, size, null);
     }
     /* поставщик может не принимать крупный блок — повторяем документационными 50 */
-    if (!res.ok && size !== 50) res = await send(50, useFilter);
-    if (!res.ok) {
-      let snip = '';
-      try { snip = (await res.text()).replace(/\s+/g, ' ').slice(0, 300); } catch (e) { }
-      throw new Error('поставщик ответил HTTP ' + res.status + (snip ? ' · ' + snip : ''));
+    if (!prod.ok && size !== 50) prod = await postProducts(env, token, key, page, 50, useFilter ? ids : null);
+    if (!prod.ok) {
+      throw new Error('поставщик не отдал товары: ' +
+        String(prod.err || prod.log.join(' | ')).slice(0, 400));
     }
 
-    let text = await res.text();
-    let d1 = null;
-    try { d1 = JSON.parse(text); } catch (e) { }
-    if (d1 && typeof d1.code === 'number' && d1.code !== 200) {
-      /* поставщик отвечает кодом ошибки внутри тела — это отказ, а не
-         данные: сначала пробуем повторить запрос без фильтра раздела */
-      if (useFilter) {
-        filterNote = 'поставщик отклонил фильтр раздела (code ' + d1.code + ')';
-        useFilter = false;
-        ids = [];
-        res = await send(size, false);
-        if (res.ok) {
-          text = await res.text();
-          try { d1 = JSON.parse(text); } catch (e2) { d1 = null; }
-        }
-      }
-      if (!d1 || (typeof d1.code === 'number' && d1.code !== 200)) {
-        throw new Error('поставщик вернул code ' + (d1 && d1.code ? d1.code : '?'));
-      }
-    }
+    let d1 = {
+      data: prod.items,
+      totalCount: prod.total || prod.items.length,
+      pageSize: prod.items.length,
+      page: page
+    };
+    let text = JSON.stringify(d1);
 
     /* фильтр принят, но совпало ноль позиций — id категорий не сошлись
        с категориями товаров: отдаём общий прайс, чтобы раздел не пустел */
-    if (useFilter && d1 && typeof d1.totalCount === 'number' && d1.totalCount === 0) {
+    if (useFilter && prod.total === 0) {
       filterNote = 'по фильтру раздела нет совпадений';
       useFilter = false;
       ids = [];
-      res = await send(size, false);
-      if (res.ok) {
-        text = await res.text();
-        try { d1 = JSON.parse(text); } catch (e2) { d1 = null; }
+      const p2 = await postProducts(env, token, key, page, size, null);
+      if (p2.ok) {
+        prod = p2;
+        d1 = {
+          data: prod.items,
+          totalCount: prod.total || prod.items.length,
+          pageSize: prod.items.length,
+          page: page
+        };
+        text = JSON.stringify(d1);
       }
     }
 
@@ -1100,6 +1146,9 @@ async function catalogPage(env, cors, url, ctx) {
         fallback: fallback,
         note: filterNote
       };
+      /* какой запрос сработал и за сколько — видно на странице в статусе */
+      d1.productVariant = prod.variant || '';
+      d1.productMs = prod.ms || 0;
       try { out = JSON.stringify(d1); } catch (e3) { out = text; }
     }
 
@@ -1278,7 +1327,8 @@ async function probeEndpoint(env, cors) {
   }
   out.token = token ? 'есть' : 'нет';
 
-  async function step(name, path, method, body) {
+  async function step(name, path, method, body, timeout) {
+    const t0 = Date.now();
     try {
       const opts = {
         method: method || 'GET',
@@ -1286,12 +1336,12 @@ async function probeEndpoint(env, cors) {
       };
       if (token) opts.headers['Authorization'] = 'Bearer ' + token;
       if (body !== undefined) opts.body = body;
-      const r = await timedFetch(cat + path, opts, 7000);
+      const r = await timedFetch(cat + path, opts, timeout || 7000);
       const t = await r.text();
-      out.steps.push({ name: name, s: r.status, body: t.replace(/\s+/g, ' ').slice(0, 350) });
+      out.steps.push({ name: name, s: r.status, ms: Date.now() - t0, body: t.replace(/\s+/g, ' ').slice(0, 350) });
       return t;
     } catch (e) {
-      out.steps.push({ name: name, s: 0, body: String((e && e.message) || e) });
+      out.steps.push({ name: name, s: 0, ms: Date.now() - t0, body: String((e && e.message) || e) });
       return '';
     }
   }
@@ -1309,8 +1359,10 @@ async function probeEndpoint(env, cors) {
 
   if (key) {
     await step('categories', '/api/v1/InternetPartner/categories/' + key);
-    await step('products p1', '/api/v1/InternetPartner/' + pid + '/products/' + key + '/?pageSize=3&page=1', 'POST',
-      JSON.stringify({ columns: ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'pictures', 'remains'], sort: { nsCode: 'asc' } }));
+    await step('products p1 · с сортировкой', '/api/v1/InternetPartner/' + pid + '/products/' + key + '/?pageSize=3&page=1', 'POST',
+      JSON.stringify({ columns: PROD_COLS, sort: { nsCode: 'asc' } }), PROBE_TIMEOUT);
+    await step('products p1 · без сортировки', '/api/v1/InternetPartner/' + pid + '/products/' + key + '/?pageSize=3&page=1', 'POST',
+      JSON.stringify({ columns: PROD_COLS }), PROBE_TIMEOUT);
 
     /* серверный фильтр: категории по ключевому слову раздела → filter.categoryIds.
        Статус и totalCount в ответе показывают, принимает ли поставщик фильтр:
@@ -1369,6 +1421,80 @@ async function probeEndpoint(env, cors) {
   return json(out, 200, cors);
 }
 
+/* ---------- диагностика ответа поставщика по товарам ---------- */
+
+/* /ptest показывает, сколько времени поставщик тратит на товары и какой
+   запрос проходит: с сортировкой, без неё, без фото, GET вместо POST.
+   Все проверки идут параллельно — ответ уходит за один заход */
+async function ptestEndpoint(env, cors, url) {
+  const pid = env.PARTNER_ID || '50d51c50-de7e-4da8-99a6-ef17104b0888';
+  const out = { catalogHost: catalogBase(env), tests: [] };
+  let token = '';
+  try {
+    const a = await bestToken(env);
+    token = a.token;
+    out.authSource = a.src || 'неизвестно';
+  } catch (e) {
+    out.tokenErr = String((e && e.message) || e);
+    return json(out, 200, cors);
+  }
+  const key = await requestKeyCached(env, token);
+  out.requestKey = key ? 'есть' : 'нет';
+  if (!key) { out.keyNote = keyNote; return json(out, 200, cors); }
+
+  const size = Math.min(50, Math.max(1, parseInt(url.searchParams.get('size') || '50', 10) || 50));
+  const path = '/api/v1/InternetPartner/' + pid + '/products/' + key + '/?pageSize=' + size + '&page=1';
+  const bodies = [
+    { label: 'полный набор + сортировка', body: prodBody(PROD_COLS, true, null) },
+    { label: 'полный набор без сортировки', body: prodBody(PROD_COLS, false, null) },
+    { label: 'без фото + сортировка', body: prodBody(PROD_COLS_LIGHT, true, null) },
+    { label: 'без фото без сортировки', body: prodBody(PROD_COLS_LIGHT, false, null) },
+    { label: 'только имя и НС-код', body: prodBody(['name', 'nsCode'], true, null) }
+  ];
+
+  const run = function (label, method, bodyText, host) {
+    const t0 = Date.now();
+    const opts = {
+      method: method,
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'User-Agent': UA,
+        'Authorization': 'Bearer ' + token
+      }
+    };
+    if (bodyText !== undefined) opts.body = bodyText;
+    return timedFetch(host + path, opts, PROBE_TIMEOUT).then(function (r) {
+      return r.text().then(function (t) {
+        let d = null;
+        try { d = JSON.parse(t); } catch (e) { }
+        const dd = (d && d.data) || d;
+        const arr = Array.isArray(dd) ? dd : ((dd && (dd.items || dd.products)) || []);
+        return {
+          label: label, s: r.status, ms: Date.now() - t0,
+          count: Array.isArray(arr) ? arr.length : 0,
+          total: (d && typeof d.totalCount === 'number') ? d.totalCount : 0,
+          code: (d && typeof d.code === 'number') ? d.code : 0,
+          sample: (Array.isArray(arr) && arr[0] && arr[0].name) ? String(arr[0].name).slice(0, 60) : '',
+          body: r.ok ? '' : t.replace(/\s+/g, ' ').slice(0, 160)
+        };
+      });
+    }, function (e) {
+      return { label: label, s: 0, ms: Date.now() - t0, err: String((e && e.message) || e).slice(0, 120) };
+    });
+  };
+
+  const jobs = [];
+  for (let i = 0; i < bodies.length; i++) {
+    jobs.push(run(bodies[i].label + ' · POST', 'POST', JSON.stringify(bodies[i].body), catalogBase(env)));
+  }
+  jobs.push(run('GET без тела', 'GET', undefined, catalogBase(env)));
+  jobs.push(run('POST на б2б-портал', 'POST', JSON.stringify(bodies[1].body), base(env)));
+  out.tests = await Promise.all(jobs);
+  out.keyNote = keyNote;
+  return json(out, 200, cors);
+}
+
 /* ---------- диагностика дерева категорий ---------- */
 
 /* /cats показывает, какой способ постраничного чтения дерева работает
@@ -1421,9 +1547,9 @@ async function catsEndpoint(env, cors) {
    в фоне — каждый /catalog и /search добавляет следующие страницы, пока не
    соберёт весь прайс; после CACHE_TTL индекс перестраивается, чтобы цены
    и остатки не устаревали. */
-const IDX_CHUNK = 2000;      /* позиций в одном чанке: меньше чанк — первые
-                                совпадения находятся на 10-й странице прайса,
-                                а не на 20-й */
+const IDX_CHUNK = 1000;      /* позиций в одном чанке: чанк меньше — разбор
+                                дешевле по CPU, а первые совпадения
+                                находятся уже на первой странице прайса */
 const IDX_BUDGET = 4;        /* страниц прайса за один вызов поиска: главный
                                 вклад в таймаут — дочитывание индекса, держим
                                 вызов быстрым, догрузка идёт фоном */
@@ -1480,53 +1606,65 @@ function freshIndex() {
   return { donePages: 0, total: 0, done: false, chunks: 0, at: Date.now() };
 }
 
-/* одна страница прайса у поставщика — тем же запросом, что отдаёт /catalog */
+/* одна страница прайса у поставщика — для построения индекса.
+   Варианты тела перебираются внутри postProducts */
 async function supplierPage(env, page, size) {
-  const pid = env.PARTNER_ID || '50d51c50-de7e-4da8-99a6-ef17104b0888';
   const token = (await bestToken(env)).token;
   let key = await requestKeyCached(env, token);
-  if (!key) throw new Error('не получен requestKey');
-  const body = JSON.stringify({
-    columns: ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'pictures', 'remains'],
-    sort: { nsCode: 'asc' }
-  });
-  const send = function (sz) {
-    return timedFetch(catalogBase(env) + '/api/v1/InternetPartner/' + pid +
-      '/products/' + key + '/?pageSize=' + sz + '&page=' + page, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'application/json',
-          'User-Agent': UA,
-          'Authorization': 'Bearer ' + token
-        },
-        body: body
-      }, SUP_TIMEOUT);
-  };
-  let res = await send(size);
-  if (res.status === 401 || res.status === 403) {
+  if (!key) return { ok: false, items: [], total: 0, log: ['не получен requestKey'] };
+  const variants = [
+    { label: 'индекс: полный набор, сортировка', body: prodBody(PROD_COLS, true, null) },
+    { label: 'индекс: полный набор, без сортировки', body: prodBody(PROD_COLS, false, null) },
+    { label: 'индекс: без фото, без сортировки', body: prodBody(PROD_COLS_LIGHT, false, null) }
+  ];
+  let r = await postProducts(env, token, key, page, size, null, { variants: variants, budget: 20000 });
+  if (!r.ok) {
+    /* ключ мог истечь — берём свежий и повторяем один раз */
     keyMem = { key: '', at: 0 };
     key = await requestKeyCached(env, token);
-    if (key) res = await send(size);
+    if (key) r = await postProducts(env, token, key, page, size, null, { variants: variants, budget: 20000 });
   }
-  if (!res.ok) throw new Error('поставщик ответил HTTP ' + res.status);
-  let d = null;
-  try { d = JSON.parse(await res.text()); } catch (e) { throw new Error('поставщик вернул не JSON'); }
-  if (d && typeof d.code === 'number' && d.code !== 200) throw new Error('поставщик вернул code ' + d.code);
-  const dd = (d && d.data) || d;
-  const arr = Array.isArray(dd) ? dd : ((dd && (dd.items || dd.products || dd.list || dd.rows)) || []);
-  let total = 0;
-  if (d && typeof d.totalCount === 'number') total = d.totalCount;
-  else if (dd && typeof dd.totalCount === 'number') total = dd.totalCount;
-  return { items: Array.isArray(arr) ? arr : [], total: total };
+  return r;
 }
 
-/* в индекс кладём только нужные поля — чанки остаются лёгкими */
-function slimItem(p) {
+/* В индекс кладём только нужные поля и храним их компактными массивами:
+   разбор 58 тысяч строк — самая дорогая операция по CPU, а в компактном
+   виде она в разы дешевле. Фото — одно, для выдачи поиска этого хватает */
+function slimRow(p) {
   if (!p || typeof p !== 'object') return null;
+  const pics = [];
+  const grab = function (v, depth) {
+    if (pics.length >= 2 || v === null || v === undefined || depth > 3) return;
+    if (typeof v === 'string') {
+      const s = v.trim();
+      if (s && pics.indexOf(s) === -1) pics.push(s);
+      return;
+    }
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length && pics.length < 2; i++) grab(v[i], depth + 1);
+      return;
+    }
+    if (typeof v === 'object') {
+      const ks = Object.keys(v);
+      for (let i = 0; i < ks.length && pics.length < 2; i++) grab(v[ks[i]], depth + 1);
+    }
+  };
+  grab(p.pictures, 0);
+  const name = p.name || '';
+  const ns = p.nsCode || '';
+  const br = p.brand || '';
+  return [
+    p.id || ns, name, ns, p.price, p.clientPrice, br,
+    pics.length ? pics[0] : '', p.remains,
+    (name + ' ' + ns + ' ' + br).toLowerCase()
+  ];
+}
+
+/* обратное преобразование строки индекса в товар для выдачи */
+function rowToItem(r) {
   return {
-    id: p.id, name: p.name, nsCode: p.nsCode, price: p.price,
-    clientPrice: p.clientPrice, brand: p.brand, pictures: p.pictures, remains: p.remains
+    id: r[0], name: r[1], nsCode: r[2], price: r[3], clientPrice: r[4],
+    brand: r[5], pictures: r[6] ? [r[6]] : [], remains: r[7]
   };
 }
 
@@ -1551,6 +1689,9 @@ async function buildIndex(env, budget) {
       try {
         r = await supplierPage(env, page, idxPageSz);
       } catch (e) {
+        r = { ok: false, items: [], total: 0, log: [String((e && e.message) || e)] };
+      }
+      if (!r.ok) {
         /* поставщик не ответил — на первом шаге пробуем документационными
            50, дальше просто откладываем догрузку до следующего запроса */
         if (st.donePages === 0 && idxBufPages === 0 && idxPageSz !== 50) {
@@ -1562,7 +1703,7 @@ async function buildIndex(env, budget) {
       if (!r.items.length) { st.done = true; break; }
       const slim = [];
       for (let i = 0; i < r.items.length; i++) {
-        const s = slimItem(r.items[i]);
+        const s = slimRow(r.items[i]);
         if (s) slim.push(s);
       }
       idxBuf = idxBuf.concat(slim);
@@ -1676,21 +1817,29 @@ async function searchEndpoint(env, cors, url) {
      сохраняется в кэше и продолжается следующим запросом, даже если изолят
      перезапущен — соединение не рвётся на CPU-лимите */
   const chunkFrom = acc ? Math.min(acc.processed, st.chunks) : 0;
-  const chunkTo = Math.min(st.chunks, chunkFrom + 3);
+  const chunkTo = Math.min(st.chunks, chunkFrom + 2);
   for (let i = chunkFrom; i < chunkTo; i++) {
     const ch = await idxChunk(i);
     if (!Array.isArray(ch)) continue;
     for (let j = 0; j < ch.length; j++) {
-      const it = ch[j];
-      if (!(has(it.name) || has(it.nsCode) || has(it.brand))) continue;
-      const b = String(it.brand || '').trim();
+      const row = ch[j];
+      if (!Array.isArray(row)) continue;
+      /* девятое поле строки — подготовленная поисковая строка:
+         сравнение идёт без приведения к регистру на каждом товаре */
+      const hay = row[8] || '';
+      let hit = false;
+      for (let t = 0; t < toks.length; t++) {
+        if (hay.indexOf(toks[t]) !== -1) { hit = true; break; }
+      }
+      if (!hit) continue;
+      const b = String(row[5] || '').trim();
       if (b) brandMap[b] = (brandMap[b] || 0) + 1;
-      const pr = priceOf(it.price) || priceOf(it.clientPrice);
+      const pr = priceOf(row[3]) || priceOf(row[4]);
       if (pr > 0) {
         if (!pMin || pr < pMin) pMin = pr;
         if (pr > pMax) pMax = pr;
       }
-      if (matched >= offset && slice.length < size) slice.push(it);
+      if (matched >= offset && slice.length < size) slice.push(rowToItem(row));
       matched += 1;
     }
   }
@@ -1779,6 +1928,7 @@ export default {
       if (url.pathname === '/') return json({ service: 'katalog-worker', status: 'ok' }, 200, cors);
       if (url.pathname === '/img') return handleImg(env, url);
       if (url.pathname === '/probe') return probeEndpoint(env, cors);
+      if (url.pathname === '/ptest') return ptestEndpoint(env, cors);
       if (url.pathname === '/cats') return catsEndpoint(env, cors);
       if (url.pathname === '/search') {
         /* индекс достраивается в фоне: сам ответ на поиск приходит сразу,
