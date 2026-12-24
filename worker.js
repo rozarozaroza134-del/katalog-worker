@@ -85,10 +85,37 @@ function manualTokenValid(tok) {
   } catch (e) { return true; }
 }
 
+/* до какого момента ручной токен живёт: чаще всего разделы не открываются
+   именно из-за истёкшего B2B_TOKEN, и без этой даты ошибка выглядит
+   загадочно */
+function manualExpiry(tok) {
+  try {
+    const p = JSON.parse(atob(String(tok).split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+    if (typeof p.exp === 'number') {
+      return new Date(p.exp * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+    }
+  } catch (e) { }
+  return 'дата неизвестна';
+}
+
 async function bestToken(env) {
   const manual = String(env.B2B_TOKEN || '').trim();
-  if (manual && manualTokenValid(manual)) return { token: manual, raw: '' };
-  return supplierJwt(env, false);
+  if (manual) {
+    if (manualTokenValid(manual)) {
+      return { token: manual, raw: '', src: 'B2B_TOKEN (действует до ' + manualExpiry(manual) + ')' };
+    }
+    /* ручной токен истёк — пробуем логин/пароль, а если его нет,
+       говорим об этом прямо: иначе ошибка выглядит как загадка */
+    try {
+      const s = await supplierJwt(env, false);
+      return { token: s.token, raw: s.raw, src: 'логин/пароль' };
+    } catch (e) {
+      throw new Error('B2B_TOKEN истёк (' + manualExpiry(manual) + '), вход по логину не сработал: ' +
+        String((e && e.message) || e).slice(0, 300));
+    }
+  }
+  const s = await supplierJwt(env, false);
+  return { token: s.token, raw: s.raw, src: 'логин/пароль' };
 }
 
 function matchQuiet(key) {
@@ -316,26 +343,95 @@ function callSupplier(env, request, path, search, bodyText, token, origin, metho
   return timedFetch((origin || catalogBase(env)) + path + search, opts, SUP_TIMEOUT);
 }
 
-/* свежий requestKey напрямую у сервиса каталога — когда идентификатор
-   в пути запроса истёк (по документации он живёт около 51 секунды) */
+/* Диагностика последней попытки получить ключ: в ошибке видно, что именно
+   ответил поставщик — ругается ли он на авторизацию, на маршрут или
+   на формат ответа */
+let keyNote = '';
+
+/* Перебор вариантов одного запроса: путь, метод и хост у поставщика
+   менялись между версиями API. Берём первый ответ, в котором есть
+   данные, вместо угадывания единственно правильного адреса */
+async function trySupplier(env, token, variants, pick, deadlineMs) {
+  const log = [];
+  const deadline = Date.now() + (deadlineMs || 12000);
+  for (let i = 0; i < variants.length; i++) {
+    if (Date.now() > deadline) { log.push('лимит времени исчерпан'); break; }
+    const v = variants[i];
+    let r = null;
+    let err = '';
+    try {
+      const hd = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'User-Agent': UA
+      };
+      if (token) hd['Authorization'] = 'Bearer ' + token;
+      const o = { method: v.method || 'GET', headers: hd };
+      if (v.body !== undefined) o.body = v.body;
+      r = await timedFetch(v.url, o, v.timeout || SUP_TIMEOUT);
+    } catch (e) { err = String((e && e.message) || e); }
+    const tag = (v.method || 'GET') + ' ' + String(v.url).replace(/^https?:\/\//, '').slice(0, 72);
+    if (!r) { log.push(tag + ' → сеть: ' + err.slice(0, 60)); continue; }
+    const text = await r.text();
+    if (!r.ok) {
+      log.push(tag + ' → HTTP ' + r.status + ' · ' + text.replace(/\s+/g, ' ').slice(0, 110));
+      continue;
+    }
+    let d = null;
+    try { d = JSON.parse(text); } catch (e) { }
+    const got = pick ? pick(d, text) : (d ? { value: d } : null);
+    if (got) { got.log = log; return got; }
+    log.push(tag + ' → 200, но нужных данных нет: ' + text.replace(/\s+/g, ' ').slice(0, 110));
+  }
+  const err = new Error(log.join(' | ').slice(0, 900));
+  err.attempts = log;
+  throw err;
+}
+
+/* ключ принимаем из любого известного места ответа */
+function pickRequestKey(d) {
+  if (!d) return null;
+  if (d.requestKey !== undefined && d.requestKey !== null) return String(d.requestKey);
+  if (d.data && d.data.requestKey !== undefined && d.data.requestKey !== null) return String(d.data.requestKey);
+  if (typeof d.data === 'string' && d.data) return d.data;
+  return null;
+}
+
+/* Свежий requestKey напрямую у сервиса каталога. Раньше ключ брали через
+   прокси /api/, где был набор запасных вариантов (POST вместо GET, адрес
+   без хвостового слэша, запасной хост) — прямой запрос эти варианты
+   потерял, и разделы перестали открываться. Варианты возвращены сюда */
 async function fetchRequestKey(env, token) {
+  const pid = env.PARTNER_ID || '50d51c50-de7e-4da8-99a6-ef17104b0888';
+  const hosts = [];
+  const pushHost = function (v) {
+    try {
+      const o = new URL(v).origin;
+      if (hosts.indexOf(o) === -1) hosts.push(o);
+    } catch (e) { }
+  };
+  pushHost(catalogBase(env));
+  pushHost(String(env.AUTH_HOST || 'https://b2b.rusklimat.com').trim());
+
+  const variants = [];
+  for (let hi = 0; hi < hosts.length; hi++) {
+    variants.push({ url: hosts[hi] + '/api/v1/InternetPartner/' + pid + '/requestKey/', method: 'GET', timeout: 6000 });
+    variants.push({ url: hosts[hi] + '/api/v1/InternetPartner/' + pid + '/requestKey', method: 'GET', timeout: 6000 });
+    variants.push({ url: hosts[hi] + '/api/v1/InternetPartner/' + pid + '/requestKey/', method: 'POST', body: '{}', timeout: 6000 });
+    variants.push({ url: hosts[hi] + '/api/v1/InternetPartner/requestKey/', method: 'GET', timeout: 6000 });
+  }
+
   try {
-    const r = await timedFetch(catalogBase(env) + '/api/v1/InternetPartner/' +
-      (env.PARTNER_ID || '') + '/requestKey/', {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'application/json',
-          'User-Agent': UA,
-          'Authorization': 'Bearer ' + token
-        }
-      }, SUP_TIMEOUT);
-    if (!r.ok) return '';
-    const d = JSON.parse(await r.text());
-    if (d && d.requestKey !== undefined && d.requestKey !== null) return String(d.requestKey);
-    if (d && d.data && d.data.requestKey !== undefined && d.data.requestKey !== null) return String(d.data.requestKey);
-  } catch (e) { }
-  return '';
+    const r = await trySupplier(env, token, variants, function (d) {
+      const k = pickRequestKey(d);
+      return k ? { key: k } : null;
+    }, 10000);
+    keyNote = 'ключ получен · ' + (r.log.length ? r.log.join(' | ') : 'первый вариант отработал');
+    return r.key;
+  } catch (e) {
+    keyNote = 'requestKey не получен · ' + String((e && e.message) || e);
+    return '';
+  }
 }
 
 /* requestKey живёт ~51 секунду — держим свежий ключ в памяти воркера,
@@ -344,7 +440,22 @@ let keyMem = { key: '', at: 0 };
 
 async function requestKeyCached(env, token) {
   if (keyMem.key && Date.now() - keyMem.at < 40000) return keyMem.key;
-  const k = await fetchRequestKey(env, token);
+  let k = await fetchRequestKey(env, token);
+  /* поставщик отклонил токен — перевыпускаем его и пробуем ещё раз */
+  if (!k && token && /HTTP (401|403)/.test(keyNote)) {
+    const manual = String(env.B2B_TOKEN || '').trim();
+    if (manual && manualTokenValid(manual)) {
+      keyNote += ' · ручной B2B_TOKEN отклонён поставщиком (по дате действует до ' +
+        manualExpiry(manual) + ') — обновите секрет B2B_TOKEN или задайте B2B_LOGIN и B2B_PASSWORD';
+    } else {
+      try {
+        const s = await supplierJwt(env, true);
+        k = await fetchRequestKey(env, s.token);
+      } catch (e) {
+        keyNote += ' · перевыпуск токена не удался: ' + String((e && e.message) || e).slice(0, 220);
+      }
+    }
+  }
   if (k) { keyMem = { key: k, at: Date.now() }; return k; }
   return keyMem.key || '';
 }
@@ -519,25 +630,57 @@ const CAT_STYLES = [
 const CAT_MAX_PAGES = 6;
 const CAT_MAX_IDS = 200;    /* сколько id категорий отдаём в filter */
 
+/* Рабочий путь к дереву категорий: у поставщика он встречается в двух
+   видах — с идентификатором партнёра и без него. Найденный путь
+   запоминаем, чтобы дальше не тратить запросы на перебор */
+let catPathTpl = '';
+
 async function fetchCatPage(env, token, key, qs) {
-  const r = await timedFetch(catalogBase(env) + '/api/v1/InternetPartner/categories/' + key + qs, {
-    method: 'GET',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json',
-      'User-Agent': UA,
-      'Authorization': 'Bearer ' + token
+  const pid = env.PARTNER_ID || '50d51c50-de7e-4da8-99a6-ef17104b0888';
+  const host = catalogBase(env);
+  const tail = key + (qs || '');
+  const variants = catPathTpl === '#broken' ? []
+    : (catPathTpl ? [{ url: host + catPathTpl + tail, method: 'GET' }]
+      : [
+          { url: host + '/api/v1/InternetPartner/categories/' + tail, method: 'GET' },
+          { url: host + '/api/v1/InternetPartner/' + pid + '/categories/' + tail, method: 'GET' },
+          { url: host + '/api/v1/InternetPartner/categories/' + tail, method: 'POST', body: '{}' }
+        ]);
+  if (!variants.length) return null;
+
+  for (let i = 0; i < variants.length; i++) {
+    const v = variants[i];
+    let r = null;
+    try {
+      const hd = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'User-Agent': UA
+      };
+      if (token) hd['Authorization'] = 'Bearer ' + token;
+      const o = { method: v.method, headers: hd };
+      if (v.body !== undefined) o.body = v.body;
+      r = await timedFetch(v.url, o, SUP_TIMEOUT);
+    } catch (e) { r = null; }
+    if (!r || !r.ok) continue;
+    let d = null;
+    try { d = JSON.parse(await r.text()); } catch (e) { continue; }
+    const dd = (d && d.data) || d;
+    const arr = Array.isArray(dd) ? dd : ((dd && (dd.items || dd.rows)) || []);
+    let total = 0;
+    if (d && typeof d.totalCount === 'number') total = d.totalCount;
+    else if (dd && typeof dd.totalCount === 'number') total = dd.totalCount;
+    if (!catPathTpl) {
+      let tpl = String(v.url).slice(host.length);
+      const at = tpl.indexOf(tail);
+      catPathTpl = (at !== -1 ? tpl.slice(0, at) : tpl) || '#broken';
     }
-  }, SUP_TIMEOUT);
-  if (!r.ok) return null;
-  let d = null;
-  try { d = JSON.parse(await r.text()); } catch (e) { return null; }
-  const dd = (d && d.data) || d;
-  const arr = Array.isArray(dd) ? dd : ((dd && (dd.items || dd.rows)) || []);
-  let total = 0;
-  if (d && typeof d.totalCount === 'number') total = d.totalCount;
-  else if (dd && typeof dd.totalCount === 'number') total = dd.totalCount;
-  return { items: Array.isArray(arr) ? arr : [], total: total };
+    return { items: Array.isArray(arr) ? arr : [], total: total };
+  }
+  /* ни один путь не подошёл — больше не перебираем, а сразу сообщаем,
+     что дерево категорий недоступно */
+  if (!catPathTpl) catPathTpl = '#broken';
+  return null;
 }
 
 /* читаем дерево целиком: сначала выбираем рабочий способ постраничного
@@ -839,7 +982,7 @@ async function catalogPage(env, cors, url, ctx) {
 
     stage = 'получение ключа';
     let key = await requestKeyCached(env, token);
-    if (!key) throw new Error('не получен requestKey');
+    if (!key) throw new Error('не получен requestKey' + (keyNote ? ' — ' + keyNote : ''));
 
     stage = 'загрузка товаров';
     const bodyOf = function (f) {
@@ -983,9 +1126,12 @@ async function catalogPage(env, cors, url, ctx) {
        странице лучше показать, чем уронить в 502. Один запрос, без
        фильтра и без чтения дерева категорий */
     try {
-      const token = (await bestToken(env)).token;
-      const key = await requestKeyCached(env, token);
-      if (key) {
+      /* аварийный ответ собираем уже имеющимся ключом: если ключа нет,
+         запрос к поставщику невозможен вовсе — тогда честнее показать
+         исходную ошибку, чем новую */
+      const key = keyMem.key || '';
+      const token = key ? (await bestToken(env)).token : '';
+      if (key && token) {
         const r = await timedFetch(catalogBase(env) + '/api/v1/InternetPartner/' + pid +
           '/products/' + key + '/?pageSize=' + Math.min(size, 50) + '&page=' + page, {
           method: 'POST',
@@ -1123,7 +1269,13 @@ async function probeEndpoint(env, cors) {
   const out = { catalogHost: cat, steps: [] };
 
   let token = '';
-  try { token = (await bestToken(env)).token; } catch (e) { out.tokenErr = String((e && e.message) || e); }
+  try {
+    const a = await bestToken(env);
+    token = a.token;
+    out.authSource = a.src || 'неизвестно';
+  } catch (e) {
+    out.tokenErr = String((e && e.message) || e);
+  }
   out.token = token ? 'есть' : 'нет';
 
   async function step(name, path, method, body) {
@@ -1152,6 +1304,8 @@ async function probeEndpoint(env, cors) {
     else if (d && d.data && d.data.requestKey !== undefined && d.data.requestKey !== null) key = String(d.data.requestKey);
   } catch (e) { }
   out.requestKey = key || 'не получен';
+  if (!key) { await fetchRequestKey(env, token); }
+  out.keyNote = keyNote;
 
   if (key) {
     await step('categories', '/api/v1/InternetPartner/categories/' + key);
@@ -1224,6 +1378,11 @@ async function catsEndpoint(env, cors) {
   try {
     const token = (await bestToken(env)).token;
     const key = await requestKeyCached(env, token);
+    if (!key) {
+      out.error = 'не получен requestKey' + (keyNote ? ' — ' + keyNote : '');
+      out.keyNote = keyNote;
+      return json(out, 200, cors);
+    }
     for (let si = 0; si < CAT_STYLES.length; si++) {
       const st = CAT_STYLES[si];
       const r = await fetchCatPage(env, token, key, st.q(1, st.size));
@@ -1247,8 +1406,10 @@ async function catsEndpoint(env, cors) {
       out.sections[g] = { count: names.length, names: names.slice(0, 40) };
     }
     out.sample = tree.slice(0, 15).map(function (c) { return c.name; });
+    out.keyNote = keyNote;
   } catch (e) {
     out.error = String((e && e.message) || e);
+    out.keyNote = keyNote;
   }
   return json(out, 200, cors);
 }
@@ -1630,6 +1791,9 @@ export default {
         /* разделы фильтрует сам поставщик (filter.categoryIds) — локальный
            индекс для них не нужен; он строится только при текстовом поиске,
            см. ветку /search выше */
+        /* но индекс всё равно подогреваем в фоне на любом визите: без него
+           первый поиск по прайсу идёт минуту, с ним — сразу */
+        if (ctx && ctx.waitUntil) ctx.waitUntil(buildIndex(env, 4).catch(function () { }));
         return catalogPage(env, cors, url, ctx);
       }
 
