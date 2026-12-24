@@ -478,16 +478,134 @@ async function proxyApi(request, env, cors, url) {
 
 /* ---------- один запрос каталога для страницы ---------- */
 
+/* ---------- категории поставщика: фильтр разделов каталога ---------- */
+
+/* Дерево категорий запрашивается один раз и кэшируется: по названиям
+   категорий ключевые слова раздела («сплит|кондиционер|…») превращаются
+   в id, которые поставщик принимает в filter.categoryIds. Товары приходят
+   уже отобранными — разделы открываются сразу, без чтения всего прайса
+   и без сбора локального индекса. */
+async function categoryTree(env, token) {
+  const ck = new Request(C + '/__cats');
+  const ttl = Number(env.CACHE_TTL) > 0 ? Number(env.CACHE_TTL) : 21600;
+  const hit = await matchQuiet(ck);
+  if (hit) {
+    const at = Number(hit.headers.get('X-Fetched-At')) || 0;
+    if (Date.now() - at < ttl * 1000) {
+      try {
+        const d = await hit.json();
+        if (Array.isArray(d) && d.length) return d;
+      } catch (e) { }
+    }
+  }
+  const key = await requestKeyCached(env, token);
+  if (!key) return [];
+  const base = catalogBase(env) + '/api/v1/InternetPartner/categories/' + key;
+  const all = [];
+  let total = 0;
+  let pageSz = 0;
+  let firstId = '';
+  for (let p = 1; p <= 8; p++) {
+    const qs = p === 1 ? '' : '?page=' + p + '&pageSize=' + pageSz;
+    let d = null;
+    try {
+      const r = await timedFetch(base + qs, {
+        method: 'GET',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+          'User-Agent': UA,
+          'Authorization': 'Bearer ' + token
+        }
+      }, SUP_TIMEOUT);
+      if (!r.ok) break;
+      d = JSON.parse(await r.text());
+    } catch (e) { break; }
+    const dd = (d && d.data) || d;
+    const arr = Array.isArray(dd) ? dd : ((dd && (dd.items || dd.rows)) || []);
+    if (!arr.length) break;
+    if (p === 1) {
+      pageSz = arr.length;
+      firstId = String(arr[0].id || '');
+      total = (d && typeof d.totalCount === 'number') ? d.totalCount : 0;
+    } else if (String(arr[0].id || '') === firstId) {
+      break;   /* параметры страницы не поддержались — вернулся тот же блок */
+    }
+    for (let i = 0; i < arr.length; i++) if (arr[i] && arr[i].id) all.push(arr[i]);
+    if (total && all.length >= total) break;
+    if (arr.length < pageSz) break;
+  }
+  if (all.length) {
+    try {
+      await caches.default.put(ck, new Response(JSON.stringify(all), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'max-age=' + ttl,
+          'X-Fetched-At': String(Date.now())
+        }
+      }));
+    } catch (e) { }
+  }
+  return all;
+}
+
+/* id категорий, чьи названия содержат ключевые слова раздела, плюс все их
+   подкатегории: фильтр сопоставляется с категорией товара, поэтому ветку
+   берём целиком. Пустой результат означает «не нашли» — вызывающий код
+   в этом случае работает без фильтра, как раньше. */
+async function categoryMatches(env, token, q) {
+  const toks = String(q || '').toLowerCase().split('|')
+    .map(function (s) { return s.trim(); }).filter(Boolean);
+  if (!toks.length) return { ids: [], names: [] };
+  const tree = await categoryTree(env, token);
+  if (!tree.length) return { ids: [], names: [] };
+  const kids = {};
+  for (let i = 0; i < tree.length; i++) {
+    const c = tree[i];
+    const p = (c.parent === undefined || c.parent === null) ? '' : String(c.parent);
+    if (!kids[p]) kids[p] = [];
+    kids[p].push(c);
+  }
+  const out = {};
+  const names = [];
+  const addSub = function (node, depth) {
+    if (!node || depth > 25) return;
+    if (node.id === undefined || node.id === null || out[node.id]) return;
+    out[node.id] = 1;
+    const sub = kids[String(node.id)] || [];
+    for (let i = 0; i < sub.length; i++) addSub(sub[i], depth + 1);
+  };
+  for (let t = 0; t < tree.length; t++) {
+    const c = tree[t];
+    const n = String(c.name || '').toLowerCase();
+    if (!n) continue;
+    for (let k = 0; k < toks.length; k++) {
+      if (n.indexOf(toks[k]) !== -1) {
+        if (names.length < 40 && names.indexOf(c.name) === -1) names.push(c.name);
+        addSub(c, 0);
+        break;
+      }
+    }
+  }
+  return { ids: Object.keys(out), names: names };
+}
+
 /* Серверная цепочка авторизация → requestKey → товары, отданная странице
    одним обычным GET: браузеру не нужен ни preflight, ни заголовок
-   Authorization, ни знание срока жизни ключа. Ошибки возвращаются с
-   указанием этапа, чтобы плашка на странице показывала, где именно сбой. */
+   Authorization, ни знание срока жизни ключа. Параметр cat добавляет
+   фильтр поставщика filter.categoryIds; если поставщик фильтр отклоняет
+   или ничего не совпадает, запрос повторяется без фильтра — раздел
+   откатывается к прежнему поведению на ключевых словах. Ошибки
+   возвращаются с указанием этапа, чтобы плашка на странице показывала,
+   где именно сбой. */
 async function catalogPage(env, cors, url) {
   const pid = env.PARTNER_ID || '50d51c50-de7e-4da8-99a6-ef17104b0888';
   const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
   const size = Math.min(200, Math.max(1, parseInt(url.searchParams.get('size') || '50', 10) || 50));
+  const cat = String(url.searchParams.get('cat') || '').trim().toLowerCase();
   const ttl = Number(env.CACHE_TTL) > 0 ? Number(env.CACHE_TTL) : 21600;
-  const ck = new Request(C + '/__cat/' + page + '/' + size);
+  const ck = new Request(C + '/__cat/' + page + '/' + size + '/' + encodeURIComponent(cat));
 
   let stale = null;
   const hit = await matchQuiet(ck);
@@ -498,19 +616,31 @@ async function catalogPage(env, cors, url) {
   }
 
   let stage = 'авторизация';
+  let ids = [];
+  let useFilter = false;
   try {
     const token = (await bestToken(env)).token;
+
+    if (cat) {
+      stage = 'фильтр раздела';
+      try { ids = (await categoryMatches(env, token, cat)).ids; } catch (e) { ids = []; }
+      useFilter = ids.length > 0;
+    }
 
     stage = 'получение ключа';
     let key = await requestKeyCached(env, token);
     if (!key) throw new Error('не получен requestKey');
 
     stage = 'загрузка товаров';
-    const body = JSON.stringify({
-      columns: ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'pictures', 'remains'],
-      sort: { nsCode: 'asc' }
-    });
-    const send = function (sz) {
+    const bodyOf = function (f) {
+      const b = {
+        columns: ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'pictures', 'remains'],
+        sort: { nsCode: 'asc' }
+      };
+      if (f) b.filter = { categoryIds: ids };
+      return JSON.stringify(b);
+    };
+    const send = function (sz, f) {
       return timedFetch(catalogBase(env) + '/api/v1/InternetPartner/' + pid +
         '/products/' + key + '/?pageSize=' + sz + '&page=' + page, {
           method: 'POST',
@@ -520,31 +650,61 @@ async function catalogPage(env, cors, url) {
             'User-Agent': UA,
             'Authorization': 'Bearer ' + token
           },
-          body: body
+          body: bodyOf(f)
         }, SUP_TIMEOUT);
     };
 
-    let res = await send(size);
+    let res = await send(size, useFilter);
     if (res.status === 401 || res.status === 403) {
       /* ключ в пути мог истечь — берём свежий и повторяем один раз */
       keyMem = { key: '', at: 0 };
       key = await requestKeyCached(env, token);
-      if (key) res = await send(size);
+      if (key) res = await send(size, useFilter);
+    }
+    /* поставщик отклонил фильтр раздела — повторяем без него: страница
+       сузит общий прайс ключевыми словами, как до перехода на фильтр */
+    if (useFilter && !res.ok) {
+      useFilter = false;
+      ids = [];
+      res = await send(size, false);
     }
     /* поставщик может не принимать крупный блок — повторяем документационными 50 */
-    if (!res.ok && size !== 50) res = await send(50);
+    if (!res.ok && size !== 50) res = await send(50, useFilter);
     if (!res.ok) {
       let snip = '';
       try { snip = (await res.text()).replace(/\s+/g, ' ').slice(0, 300); } catch (e) { }
       throw new Error('поставщик ответил HTTP ' + res.status + (snip ? ' · ' + snip : ''));
     }
 
-    const text = await res.text();
-    let wrapped = 0;
-    try { const d0 = JSON.parse(text); if (d0 && typeof d0.code === 'number') wrapped = d0.code; } catch (e) { }
-    if (wrapped && wrapped !== 200) throw new Error('поставщик вернул code ' + wrapped);
+    let text = await res.text();
+    let d1 = null;
+    try { d1 = JSON.parse(text); } catch (e) { }
+    if (d1 && typeof d1.code === 'number' && d1.code !== 200) {
+      throw new Error('поставщик вернул code ' + d1.code);
+    }
 
-    const stored = new Response(text, {
+    /* фильтр принят, но совпало ноль позиций — id категорий не сошлись
+       с категориями товаров: отдаём общий прайс, чтобы раздел не пустел */
+    if (useFilter && d1 && typeof d1.totalCount === 'number' && d1.totalCount === 0) {
+      useFilter = false;
+      ids = [];
+      res = await send(size, false);
+      if (res.ok) {
+        text = await res.text();
+        try { d1 = JSON.parse(text); } catch (e2) { d1 = null; }
+      }
+    }
+
+    /* отмечаем в ответе, что выдача уже отобрана поставщиком по разделу —
+       страница в этом случае не повторяет фильтрацию ключевыми словами */
+    let out = text;
+    if (d1) {
+      d1.filtered = useFilter;
+      d1.cats = ids.length;
+      try { out = JSON.stringify(d1); } catch (e3) { out = text; }
+    }
+
+    const stored = new Response(out, {
       status: 200,
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
@@ -553,11 +713,12 @@ async function catalogPage(env, cors, url) {
       }
     });
     caches.default.put(ck, stored.clone()).catch(function () { });
-    return new Response(text, {
+    return new Response(out, {
       status: 200,
       headers: withCors({
         'Content-Type': 'application/json; charset=utf-8',
-        'X-Cache': 'MISS'
+        'X-Cache': 'MISS',
+        'X-Filtered': useFilter ? String(ids.length) : '0'
       }, cors)
     });
   } catch (e) {
@@ -694,6 +855,25 @@ async function probeEndpoint(env, cors) {
     await step('categories', '/api/v1/InternetPartner/categories/' + key);
     await step('products p1', '/api/v1/InternetPartner/' + pid + '/products/' + key + '/?pageSize=3&page=1', 'POST',
       JSON.stringify({ columns: ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'pictures', 'remains'], sort: { nsCode: 'asc' } }));
+
+    /* серверный фильтр: категории по ключевому слову раздела → filter.categoryIds.
+       Статус и totalCount в ответе показывают, принимает ли поставщик фильтр:
+       у отфильтрованной выдачи totalCount намного меньше общего прайса */
+    try {
+      const fm = await categoryMatches(env, token, 'кондиционер');
+      out.filterCats = fm.ids.length;
+      out.filterNames = fm.names.slice(0, 8);
+      if (fm.ids.length) {
+        await step('products filter', '/api/v1/InternetPartner/' + pid + '/products/' + key + '/?pageSize=3&page=1', 'POST',
+          JSON.stringify({
+            columns: ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'pictures', 'remains'],
+            filter: { categoryIds: fm.ids.slice(0, 300) },
+            sort: { nsCode: 'asc' }
+          }));
+      } else {
+        out.filterNote = 'по слову «кондиционер» категории не найдены — разделы работают на ключевых словах';
+      }
+    } catch (e) { out.filterErr = String((e && e.message) || e); }
   }
 
   /* документация API: ищем описание метода товаров — если там есть серверный
@@ -1103,11 +1283,9 @@ export default {
         return searchEndpoint(env, cors, url);
       }
       if (url.pathname === '/catalog') {
-        /* фоном дочитываем прайс для серверного индекса — поиск становится
-           доступнее с каждым открытием каталога */
-        if (ctx && ctx.waitUntil) {
-          ctx.waitUntil(buildIndex(env, 4).catch(function () { }));
-        }
+        /* разделы фильтрует сам поставщик (filter.categoryIds) — локальный
+           индекс для них не нужен; он строится только при текстовом поиске,
+           см. ветку /search выше */
         return catalogPage(env, cors, url);
       }
 
