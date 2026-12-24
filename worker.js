@@ -480,115 +480,322 @@ async function proxyApi(request, env, cors, url) {
 
 /* ---------- категории поставщика: фильтр разделов каталога ---------- */
 
+/* Ключевые слова разделов — корни слов, а не словоформы: «кондицион»
+   находит и «Кондиционеры», и «Кондиционирование». Один и тот же набор
+   применяет воркер (ищет категории) и страница (ищет товары). */
+const CAT_STEMS = {
+  ac: ['кондицион', 'сплит', 'мультисплит', 'внешний блок', 'внутренний блок'],
+  vent: ['вентилятор', 'вытяжк', 'приточн', 'воздуховод', 'решетк', 'решётк', 'клапан', 'дефлектор', 'шумоглуш', 'компенсатор', 'конфузор', 'диффузор', 'увлажн', 'поворотн', 'тройник', 'переходник', 'адаптер', 'гибк'],
+  heat: ['радиатор', 'конвектор', 'котел', 'котёл', 'теплый пол', 'тёплый пол', 'бойлер', 'обогрев', 'маслян', 'тепловентилятор', 'пушка', 'сушилк', 'полотенцесуш']
+};
+
+function catTokens(cat) {
+  const c = String(cat || '').trim().toLowerCase();
+  if (!c) return [];
+  if (CAT_STEMS[c]) return CAT_STEMS[c];
+  return c.split('|').map(function (s) { return s.trim(); }).filter(Boolean);
+}
+
+function catHit(name, toks) {
+  const n = String(name === undefined || name === null ? '' : name).toLowerCase();
+  if (!n || !toks || !toks.length) return false;
+  for (let i = 0; i < toks.length; i++) if (n.indexOf(toks[i]) !== -1) return true;
+  return false;
+}
+
+/* способы постранично прочитать дерево категорий: у поставщика параметры
+   называются по-разному, поэтому проверяем все и берём тот, который вернул
+   больше всего записей */
+const CAT_STYLES = [
+  { q: function () { return ''; }, size: 0 },
+  { q: function (p, sz) { return '?page=' + p + '&pageSize=' + sz; }, size: 500 },
+  { q: function (p, sz) { return '?page=' + p + '&size=' + sz; }, size: 500 },
+  { q: function (p) { return '?page=' + p; }, size: 0 }
+];
+/* страниц дерева за один вызов воркера: больше не читаем никогда.
+   В бесплатном тарифе Cloudflare не больше 50 подзапросов на вызов,
+   и падать из-за дерева категорий нельзя — лучше отдать раздел
+   по ключевым словам */
+const CAT_MAX_PAGES = 6;
+const CAT_MAX_IDS = 200;    /* сколько id категорий отдаём в filter */
+
+async function fetchCatPage(env, token, key, qs) {
+  const r = await timedFetch(catalogBase(env) + '/api/v1/InternetPartner/categories/' + key + qs, {
+    method: 'GET',
+    headers: {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+      'User-Agent': UA,
+      'Authorization': 'Bearer ' + token
+    }
+  }, SUP_TIMEOUT);
+  if (!r.ok) return null;
+  let d = null;
+  try { d = JSON.parse(await r.text()); } catch (e) { return null; }
+  const dd = (d && d.data) || d;
+  const arr = Array.isArray(dd) ? dd : ((dd && (dd.items || dd.rows)) || []);
+  let total = 0;
+  if (d && typeof d.totalCount === 'number') total = d.totalCount;
+  else if (dd && typeof dd.totalCount === 'number') total = dd.totalCount;
+  return { items: Array.isArray(arr) ? arr : [], total: total };
+}
+
+/* читаем дерево целиком: сначала выбираем рабочий способ постраничного
+   чтения, потом добираем страницы до общего количества. Число запросов к
+   поставщику ограничено — в бесплатном тарифе Cloudflare не больше 50
+   подзапросов на вызов воркера, и дерево не должно съедать этот лимит */
+async function loadCategoryTree(env, token) {
+  let key = await requestKeyCached(env, token);
+  if (!key) return { items: [], complete: false };
+
+  const flat = function (arr) {
+    const out = [];
+    const seen0 = {};
+    for (let i = 0; i < arr.length; i++) {
+      const c = arr[i];
+      if (!c || c.id === undefined || c.id === null) continue;
+      const id = String(c.id);
+      if (seen0[id]) continue;
+      seen0[id] = 1;
+      out.push({
+        id: id,
+        name: c.name || '',
+        parent: (c.parent === undefined || c.parent === null) ? '' : String(c.parent)
+      });
+    }
+    return out;
+  };
+
+  /* 1. по одному запросу на способ постраничного чтения: если поставщик
+        отдал всё дерево сразу (totalCount совпал с числом записей) —
+        чтение на этом закончено */
+  const cand = [];
+  for (let si = 0; si < CAT_STYLES.length; si++) {
+    const st = CAT_STYLES[si];
+    const r = await fetchCatPage(env, token, key, st.q(1, st.size));
+    if (!r || !r.items.length) continue;
+    const one = r.total ? r.items.length >= r.total : false;
+    cand.push({ st: st, items: r.items, total: r.total || 0, first: String(r.items[0].id || '') });
+    if (one) return { items: flat(r.items), complete: true };
+  }
+  if (!cand.length) return { items: [], complete: false };
+
+  /* 2. берём способ, отдавший больше всего записей, и читаем страницы.
+        Если этот способ не листает (первая запись повторяется) — пробуем
+        следующий. Бюджет страниц общий на все способы */
+  cand.sort(function (a, b) { return b.items.length - a.items.length; });
+  const all = [];
+  const seen = {};
+  const push = function (arr) {
+    for (let i = 0; i < arr.length; i++) {
+      const c = arr[i];
+      if (!c || c.id === undefined || c.id === null) continue;
+      const id = String(c.id);
+      if (seen[id]) continue;
+      seen[id] = 1;
+      all.push({
+        id: id,
+        name: c.name || '',
+        parent: (c.parent === undefined || c.parent === null) ? '' : String(c.parent)
+      });
+    }
+  };
+  let total = cand[0].total || 0;
+  let budget = CAT_MAX_PAGES;
+  for (let ci = 0; ci < cand.length && budget > 0; ci++) {
+    const c = cand[ci];
+    if (c.total > total) total = c.total;
+    push(c.items);
+    for (let p = 2; budget > 0; p++) {
+      if (total && all.length >= total) break;
+      let r = await fetchCatPage(env, token, key, c.st.q(p, c.st.size));
+      budget -= 1;
+      if (!r) {
+        /* ключ мог истечь — берём свежий и пробуем страницу ещё раз */
+        keyMem = { key: '', at: 0 };
+        const nk = await requestKeyCached(env, token);
+        if (!nk) break;
+        key = nk;
+        r = await fetchCatPage(env, token, key, c.st.q(p, c.st.size));
+        budget -= 1;
+        if (!r) break;
+      }
+      if (!r.items.length) break;                            /* дерево закончилось */
+      const fid = String(r.items[0].id || '');
+      if (fid && c.first && fid === c.first) break;          /* этот способ не листает */
+      if (r.total > total) total = r.total;
+      push(r.items);
+    }
+    if (total && all.length >= total) break;
+  }
+  return { items: all, complete: !!(total && all.length >= total) };
+}
+
 /* Дерево категорий запрашивается один раз и кэшируется: по названиям
-   категорий ключевые слова раздела («сплит|кондиционер|…») превращаются
-   в id, которые поставщик принимает в filter.categoryIds. Товары приходят
-   уже отобранными — разделы открываются сразу, без чтения всего прайса
-   и без сбора локального индекса. */
+   категорий ключевые слова раздела превращаются в id, которые поставщик
+   принимает в filter.categoryIds. Товары приходят уже отобранными —
+   разделы открываются сразу, без чтения всего прайса. */
 async function categoryTree(env, token) {
-  const ck = new Request(C + '/__cats');
+  /* ключ с версией: прежняя копия дерева была неполной, и с новым
+     чтением страниц её надо сбросить, а не ждать шесть часов */
+  const ck = new Request(C + '/__cats3');
   const ttl = Number(env.CACHE_TTL) > 0 ? Number(env.CACHE_TTL) : 21600;
   const hit = await matchQuiet(ck);
   if (hit) {
     const at = Number(hit.headers.get('X-Fetched-At')) || 0;
-    if (Date.now() - at < ttl * 1000) {
+    const hTtl = Number(hit.headers.get('X-Ttl')) || ttl;
+    if (Date.now() - at < hTtl * 1000) {
       try {
         const d = await hit.json();
-        if (Array.isArray(d) && d.length) return d;
+        if (d && Array.isArray(d.items) && d.items.length) return d.items;
       } catch (e) { }
     }
   }
-  const key = await requestKeyCached(env, token);
-  if (!key) return [];
-  const base = catalogBase(env) + '/api/v1/InternetPartner/categories/' + key;
-  const all = [];
-  let total = 0;
-  let pageSz = 0;
-  let firstId = '';
-  for (let p = 1; p <= 8; p++) {
-    const qs = p === 1 ? '' : '?page=' + p + '&pageSize=' + pageSz;
-    let d = null;
+  const res = await loadCategoryTree(env, token);
+  const tree = res.items || [];
+  if (tree.length) {
+    /* неполное дерево живёт недолго: оно дочитывается следующими
+       запросами, и список разделов пересчитывается */
+    const life = res.complete ? ttl : Math.min(ttl, 900);
     try {
-      const r = await timedFetch(base + qs, {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'application/json',
-          'User-Agent': UA,
-          'Authorization': 'Bearer ' + token
-        }
-      }, SUP_TIMEOUT);
-      if (!r.ok) break;
-      d = JSON.parse(await r.text());
-    } catch (e) { break; }
-    const dd = (d && d.data) || d;
-    const arr = Array.isArray(dd) ? dd : ((dd && (dd.items || dd.rows)) || []);
-    if (!arr.length) break;
-    if (p === 1) {
-      pageSz = arr.length;
-      firstId = String(arr[0].id || '');
-      total = (d && typeof d.totalCount === 'number') ? d.totalCount : 0;
-    } else if (String(arr[0].id || '') === firstId) {
-      break;   /* параметры страницы не поддержались — вернулся тот же блок */
-    }
-    for (let i = 0; i < arr.length; i++) if (arr[i] && arr[i].id) all.push(arr[i]);
-    if (total && all.length >= total) break;
-    if (arr.length < pageSz) break;
-  }
-  if (all.length) {
-    try {
-      await caches.default.put(ck, new Response(JSON.stringify(all), {
+      await caches.default.put(ck, new Response(JSON.stringify({ items: tree, complete: res.complete }), {
         status: 200,
         headers: {
           'Content-Type': 'application/json',
-          'Cache-Control': 'max-age=' + ttl,
+          'Cache-Control': 'max-age=' + life,
+          'X-Ttl': String(life),
           'X-Fetched-At': String(Date.now())
         }
       }));
     } catch (e) { }
   }
-  return all;
+  return tree;
 }
 
 /* id категорий, чьи названия содержат ключевые слова раздела, плюс все их
    подкатегории: фильтр сопоставляется с категорией товара, поэтому ветку
    берём целиком. Пустой результат означает «не нашли» — вызывающий код
-   в этом случае работает без фильтра, как раньше. */
-async function categoryMatches(env, token, q) {
-  const toks = String(q || '').toLowerCase().split('|')
-    .map(function (s) { return s.trim(); }).filter(Boolean);
+   в этом случае подбирает товары по названиям. */
+async function categoryMatches(env, token, cat) {
+  const toks = catTokens(cat);
   if (!toks.length) return { ids: [], names: [] };
+  const ttl = Number(env.CACHE_TTL) > 0 ? Number(env.CACHE_TTL) : 21600;
+  /* готовый список id раздела кэшируется: в горячем пути не нужно
+     ни перечитывать дерево, ни разбирать полторы тысячи категорий */
+  const sk = new Request(C + '/__sec/' + encodeURIComponent(cat));
+  const sLife = Math.min(ttl, 900);   /* список id пересчитывается часто:
+                                         дерево категорий ещё дочитывается */
+  const sh = await matchQuiet(sk);
+  if (sh) {
+    const at = Number(sh.headers.get('X-Fetched-At')) || 0;
+    if (Date.now() - at < sLife * 1000) {
+      try {
+        const sd = await sh.json();
+        if (sd && Array.isArray(sd.ids)) return { ids: sd.ids, names: sd.names || [] };
+      } catch (e) { }
+    }
+  }
   const tree = await categoryTree(env, token);
   if (!tree.length) return { ids: [], names: [] };
   const kids = {};
   for (let i = 0; i < tree.length; i++) {
-    const c = tree[i];
-    const p = (c.parent === undefined || c.parent === null) ? '' : String(c.parent);
+    const p = tree[i].parent || '';
     if (!kids[p]) kids[p] = [];
-    kids[p].push(c);
+    kids[p].push(tree[i]);
   }
   const out = {};
   const names = [];
   const addSub = function (node, depth) {
     if (!node || depth > 25) return;
-    if (node.id === undefined || node.id === null || out[node.id]) return;
+    if (out[node.id]) return;
     out[node.id] = 1;
-    const sub = kids[String(node.id)] || [];
+    const sub = kids[node.id] || [];
     for (let i = 0; i < sub.length; i++) addSub(sub[i], depth + 1);
   };
   for (let t = 0; t < tree.length; t++) {
     const c = tree[t];
-    const n = String(c.name || '').toLowerCase();
-    if (!n) continue;
-    for (let k = 0; k < toks.length; k++) {
-      if (n.indexOf(toks[k]) !== -1) {
-        if (names.length < 40 && names.indexOf(c.name) === -1) names.push(c.name);
-        addSub(c, 0);
-        break;
-      }
-    }
+    if (!catHit(c.name, toks)) continue;
+    if (names.length < 60 && names.indexOf(c.name) === -1) names.push(c.name);
+    addSub(c, 0);
   }
-  return { ids: Object.keys(out), names: names };
+  /* id ограничиваем: поставщик не обязан принимать длинные списки,
+     а лишние id всё равно не ускоряют выборку */
+  const ids = Object.keys(out).slice(0, CAT_MAX_IDS);
+  try {
+    await caches.default.put(sk, new Response(JSON.stringify({ ids: ids, names: names }), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'max-age=' + sLife,
+        'X-Fetched-At': String(Date.now())
+      }
+    }));
+  } catch (e) { }
+  return { ids: ids, names: names };
+}
+
+/* один запрос страницы прайса у поставщика — общий помощник для разделов
+   и для подбора товаров по названиям */
+async function postProducts(env, token, key, page, size, filterIds) {
+  const pid = env.PARTNER_ID || '50d51c50-de7e-4da8-99a6-ef17104b0888';
+  const body = {
+    columns: ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'pictures', 'remains'],
+    sort: { nsCode: 'asc' }
+  };
+  if (filterIds && filterIds.length) body.filter = { categoryIds: filterIds };
+  const r = await timedFetch(catalogBase(env) + '/api/v1/InternetPartner/' + pid +
+    '/products/' + key + '/?pageSize=' + size + '&page=' + page, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'User-Agent': UA,
+        'Authorization': 'Bearer ' + token
+      },
+      body: JSON.stringify(body)
+    }, SUP_TIMEOUT);
+  if (!r.ok) throw new Error('поставщик ответил HTTP ' + r.status);
+  const d = JSON.parse(await r.text());
+  if (d && typeof d.code === 'number' && d.code !== 200) throw new Error('поставщик вернул code ' + d.code);
+  const dd = (d && d.data) || d;
+  const arr = Array.isArray(dd) ? dd : ((dd && (dd.items || dd.products || dd.list || dd.rows)) || []);
+  let total = 0;
+  if (d && typeof d.totalCount === 'number') total = d.totalCount;
+  else if (dd && typeof dd.totalCount === 'number') total = dd.totalCount;
+  return { items: Array.isArray(arr) ? arr : [], total: total };
+}
+
+/* запасной путь для раздела: фильтр по категориям недоступен — отбираем
+   товары по тем же ключевым словам, просматривая начало прайса. Раздел
+   остаётся непустым, а страница не перефильтровывает выдачу повторно */
+async function scanSection(env, token, cat, size) {
+  const toks = catTokens(cat);
+  if (!toks.length) return null;
+  let key = await requestKeyCached(env, token);
+  if (!key) return null;
+  const out = [];
+  const seen = {};
+  const limit = Math.max(size || 50, 50);
+  /* страницы прайса берём не подряд, а через равные интервалы: прайс
+     отсортирован по НС-коду, и подряд идущие страницы содержат один тип
+     оборудования — раздел в них может просто не встретиться */
+  const pages = [1, 15, 30, 45, 60, 80, 100, 115];
+  for (let pi = 0; pi < pages.length; pi++) {
+    let r;
+    try { r = await postProducts(env, token, key, pages[pi], 50, null); }
+    catch (e) { break; }
+    if (!r.items.length) continue;
+    for (let i = 0; i < r.items.length; i++) {
+      const it = r.items[i];
+      if (!(catHit(it.name, toks) || catHit(it.brand, toks) || catHit(it.nsCode, toks))) continue;
+      const id = String(it.nsCode || it.id || it.name || '');
+      if (!id || seen[id]) continue;
+      seen[id] = 1;
+      out.push(it);
+    }
+    if (out.length >= limit) break;
+  }
+  return { items: out };
 }
 
 /* Серверная цепочка авторизация → requestKey → товары, отданная странице
@@ -599,7 +806,7 @@ async function categoryMatches(env, token, q) {
    откатывается к прежнему поведению на ключевых словах. Ошибки
    возвращаются с указанием этапа, чтобы плашка на странице показывала,
    где именно сбой. */
-async function catalogPage(env, cors, url) {
+async function catalogPage(env, cors, url, ctx) {
   const pid = env.PARTNER_ID || '50d51c50-de7e-4da8-99a6-ef17104b0888';
   const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
   const size = Math.min(200, Math.max(1, parseInt(url.searchParams.get('size') || '50', 10) || 50));
@@ -618,6 +825,8 @@ async function catalogPage(env, cors, url) {
   let stage = 'авторизация';
   let ids = [];
   let useFilter = false;
+  let filterNote = '';
+  let catIdsFound = 0;      /* сколько id категорий нашлось для раздела */
   try {
     const token = (await bestToken(env)).token;
 
@@ -625,6 +834,7 @@ async function catalogPage(env, cors, url) {
       stage = 'фильтр раздела';
       try { ids = (await categoryMatches(env, token, cat)).ids; } catch (e) { ids = []; }
       useFilter = ids.length > 0;
+      catIdsFound = ids.length;
     }
 
     stage = 'получение ключа';
@@ -664,6 +874,7 @@ async function catalogPage(env, cors, url) {
     /* поставщик отклонил фильтр раздела — повторяем без него: страница
        сузит общий прайс ключевыми словами, как до перехода на фильтр */
     if (useFilter && !res.ok) {
+      filterNote = 'поставщик отклонил фильтр раздела (HTTP ' + res.status + ')';
       useFilter = false;
       ids = [];
       res = await send(size, false);
@@ -680,12 +891,27 @@ async function catalogPage(env, cors, url) {
     let d1 = null;
     try { d1 = JSON.parse(text); } catch (e) { }
     if (d1 && typeof d1.code === 'number' && d1.code !== 200) {
-      throw new Error('поставщик вернул code ' + d1.code);
+      /* поставщик отвечает кодом ошибки внутри тела — это отказ, а не
+         данные: сначала пробуем повторить запрос без фильтра раздела */
+      if (useFilter) {
+        filterNote = 'поставщик отклонил фильтр раздела (code ' + d1.code + ')';
+        useFilter = false;
+        ids = [];
+        res = await send(size, false);
+        if (res.ok) {
+          text = await res.text();
+          try { d1 = JSON.parse(text); } catch (e2) { d1 = null; }
+        }
+      }
+      if (!d1 || (typeof d1.code === 'number' && d1.code !== 200)) {
+        throw new Error('поставщик вернул code ' + (d1 && d1.code ? d1.code : '?'));
+      }
     }
 
     /* фильтр принят, но совпало ноль позиций — id категорий не сошлись
        с категориями товаров: отдаём общий прайс, чтобы раздел не пустел */
     if (useFilter && d1 && typeof d1.totalCount === 'number' && d1.totalCount === 0) {
+      filterNote = 'по фильтру раздела нет совпадений';
       useFilter = false;
       ids = [];
       res = await send(size, false);
@@ -695,12 +921,42 @@ async function catalogPage(env, cors, url) {
       }
     }
 
+    /* фильтр категорий не сработал — отбираем раздел по тем же ключевым
+       словам, просматривая начало прайса: раздел не остаётся пустым,
+       а страница не перефильтровывает выдачу повторно */
+    let fallback = false;
+    if (!useFilter && cat) {
+      stage = 'подбор раздела по названиям';
+      try {
+        const sc = await scanSection(env, token, cat, size);
+        if (sc && sc.items.length) {
+          fallback = true;
+          d1 = {
+            data: sc.items,
+            totalCount: sc.items.length,
+            pageSize: sc.items.length,
+            page: 1,
+            totalPageCount: 1
+          };
+          text = JSON.stringify(d1);
+        }
+      } catch (e) { }
+    }
+
     /* отмечаем в ответе, что выдача уже отобрана поставщиком по разделу —
        страница в этом случае не повторяет фильтрацию ключевыми словами */
     let out = text;
     if (d1) {
-      d1.filtered = useFilter;
-      d1.cats = ids.length;
+      d1.filtered = useFilter || fallback;
+      d1.cats = catIdsFound;
+      d1.fallback = fallback;
+      /* что именно произошло с фильтром — видно и в /probe, и на странице */
+      d1.filterInfo = {
+        ids: catIdsFound,
+        used: useFilter,
+        fallback: fallback,
+        note: filterNote
+      };
       try { out = JSON.stringify(d1); } catch (e3) { out = text; }
     }
 
@@ -723,6 +979,44 @@ async function catalogPage(env, cors, url) {
     });
   } catch (e) {
     if (stale) return fromCache(stale, cors, 'STALE');
+    /* аварийный круг: отдаём общий прайс даже с ошибкой — каталог на
+       странице лучше показать, чем уронить в 502. Один запрос, без
+       фильтра и без чтения дерева категорий */
+    try {
+      const token = (await bestToken(env)).token;
+      const key = await requestKeyCached(env, token);
+      if (key) {
+        const r = await timedFetch(catalogBase(env) + '/api/v1/InternetPartner/' + pid +
+          '/products/' + key + '/?pageSize=' + Math.min(size, 50) + '&page=' + page, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'User-Agent': UA,
+            'Authorization': 'Bearer ' + token
+          },
+          body: JSON.stringify({
+            columns: ['name', 'nsCode', 'price', 'clientPrice', 'brand', 'pictures', 'remains'],
+            sort: { nsCode: 'asc' }
+          })
+        }, SUP_TIMEOUT);
+        if (r.ok) {
+          const t = await r.text();
+          const d = JSON.parse(t);
+          d.filtered = false;
+          d.cats = 0;
+          d.fallback = false;
+          d.filterInfo = { ids: 0, used: false, fallback: false, note: 'резервный ответ: ' + stage };
+          return new Response(JSON.stringify(d), {
+            status: 200,
+            headers: withCors({
+              'Content-Type': 'application/json; charset=utf-8',
+              'X-Cache': 'RESCUE'
+            }, cors)
+          });
+        }
+      }
+    } catch (e2) { }
     return json({
       error: 'catalog_error',
       stage: stage,
@@ -730,6 +1024,14 @@ async function catalogPage(env, cors, url) {
     }, 502, cors);
   }
 }
+
+/* ---------- лимит подзапросов ---------- */
+
+/* В бесплатном тарифе Cloudflare на один вызов воркера не больше 50
+   подзапросов: при превышении Cloudflare обрывает вызов и отдаёт 502.
+   Поэтому весь обход дерева категорий и страниц прайса жёстко ограничен
+   (CAT_MAX_PAGES и список страниц в scanSection), а готовые ответы
+   лежат в кэше — в типовом запросе уходит 3–6 подзапросов */
 
 /* ---------- прокси картинок ---------- */
 
@@ -860,9 +1162,12 @@ async function probeEndpoint(env, cors) {
        Статус и totalCount в ответе показывают, принимает ли поставщик фильтр:
        у отфильтрованной выдачи totalCount намного меньше общего прайса */
     try {
-      const fm = await categoryMatches(env, token, 'кондиционер');
+      const fm = await categoryMatches(env, token, 'ac');
       out.filterCats = fm.ids.length;
       out.filterNames = fm.names.slice(0, 8);
+      const tr = await categoryTree(env, token);
+      out.treeCount = tr.length;
+      out.treeNames = tr.slice(0, 40).map(function (c) { return c.name; });
       if (fm.ids.length) {
         await step('products filter', '/api/v1/InternetPartner/' + pid + '/products/' + key + '/?pageSize=3&page=1', 'POST',
           JSON.stringify({
@@ -871,7 +1176,7 @@ async function probeEndpoint(env, cors) {
             sort: { nsCode: 'asc' }
           }));
       } else {
-        out.filterNote = 'по слову «кондиционер» категории не найдены — разделы работают на ключевых словах';
+        out.filterNote = 'по разделу «ac» категории не найдены — раздел подбирается по названиям товаров';
       }
     } catch (e) { out.filterErr = String((e && e.message) || e); }
   }
@@ -906,6 +1211,44 @@ async function probeEndpoint(env, cors) {
         out.swagger[p] = rec;
       });
     } catch (e) { }
+  }
+  return json(out, 200, cors);
+}
+
+/* ---------- диагностика дерева категорий ---------- */
+
+/* /cats показывает, какой способ постраничного чтения дерева работает
+   и какие категории попадают в разделы каталога */
+async function catsEndpoint(env, cors) {
+  const out = { styles: [], fetched: 0, sections: {}, sample: [] };
+  try {
+    const token = (await bestToken(env)).token;
+    const key = await requestKeyCached(env, token);
+    for (let si = 0; si < CAT_STYLES.length; si++) {
+      const st = CAT_STYLES[si];
+      const r = await fetchCatPage(env, token, key, st.q(1, st.size));
+      out.styles.push({
+        q: st.q(1, st.size),
+        ok: !!(r && r.items.length),
+        count: r ? r.items.length : 0,
+        total: r ? r.total : 0
+      });
+    }
+    const tree = await categoryTree(env, token);
+    out.fetched = tree.length;
+    out.names = tree.slice(0, 60).map(function (c) { return c.name; });
+    const groups = Object.keys(CAT_STEMS);
+    for (let gi = 0; gi < groups.length; gi++) {
+      const g = groups[gi];
+      const names = [];
+      for (let i = 0; i < tree.length; i++) {
+        if (catHit(tree[i].name, CAT_STEMS[g])) names.push(tree[i].name);
+      }
+      out.sections[g] = { count: names.length, names: names.slice(0, 40) };
+    }
+    out.sample = tree.slice(0, 15).map(function (c) { return c.name; });
+  } catch (e) {
+    out.error = String((e && e.message) || e);
   }
   return json(out, 200, cors);
 }
@@ -1275,6 +1618,7 @@ export default {
       if (url.pathname === '/') return json({ service: 'katalog-worker', status: 'ok' }, 200, cors);
       if (url.pathname === '/img') return handleImg(env, url);
       if (url.pathname === '/probe') return probeEndpoint(env, cors);
+      if (url.pathname === '/cats') return catsEndpoint(env, cors);
       if (url.pathname === '/search') {
         /* индекс достраивается в фоне: сам ответ на поиск приходит сразу,
            а не через полминуты ожидания страниц прайса — именно это
@@ -1286,7 +1630,7 @@ export default {
         /* разделы фильтрует сам поставщик (filter.categoryIds) — локальный
            индекс для них не нужен; он строится только при текстовом поиске,
            см. ветку /search выше */
-        return catalogPage(env, cors, url);
+        return catalogPage(env, cors, url, ctx);
       }
 
       if (url.pathname.indexOf('/api/') === 0) {
