@@ -1062,7 +1062,7 @@ async function refreshStaleCatalog(env, url, ck) {
     }
     const key = await requestKeyCached(env, token);
     if (!key) return;
-    const prod = await postProducts(env, token, key, page, size, useFilter ? ids : null);
+    let prod ? ids : null);
     if (!prod.ok && useFilter) prod = await postProducts(env, token, key, page, size, null);
     if (!prod.ok) return;
     const d1 = {
@@ -1144,7 +1144,7 @@ async function catalogPage(env, cors, url, ctx) {
       : Promise.resolve({ ids: [], names: [] });
     stage = 'получение ключа';
     const keyP = requestKeyCached(env, token);
-    const [catRes, key] = await Promise.all([catP, keyP]);
+    let [catRes, key] = await Promise.all([catP, keyP]);
     ids = (catRes && catRes.ids) || [];
     useFilter = ids.length > 0;
     catIdsFound = ids.length;
