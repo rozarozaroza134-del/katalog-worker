@@ -2,5 +2,14 @@
   "name": "katalog-72rkt",
   "main": "worker.js",
   "compatibility_date": "2025-12-01",
-  "workers_dev": true
+  "workers_dev": true,
+  "vars": {
+    "CACHE_TTL": "21600",
+    "SUPPLIER_URL": "https://b2b.rusklimat.com",
+    "CATALOG_HOST": "https://internet-partner.rusklimat.com",
+    "PARTNER_ID": "50d51c50-de7e-4da8-99a6-ef17104b0888"
+  },
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  }
 }
