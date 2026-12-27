@@ -1044,7 +1044,7 @@ function withServedState(res, state, cors) {
 
 async function refreshStaleCatalog(env, url, ck) {
   const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
-  const size = Math.min(200, Math.max(1, parseInt(url.searchParams.get('size') || '50', 10) || 50));
+  const size = Math.min(200, Math.max(1, parseInt(url.searchParams.get('size') || '50', 10) || 50);
   const cat = String(url.searchParams.get('cat') || '').trim().toLowerCase();
   /* флаг в кэше: параллельные запросы в течение 60 секунд ждут того же
      обновления — лишние запросы к поставщику не идут */
@@ -1062,7 +1062,7 @@ async function refreshStaleCatalog(env, url, ck) {
     }
     const key = await requestKeyCached(env, token);
     if (!key) return;
-    let prod ? ids : null);
+    let prod = await postProducts(env, token, key, page, size, useFilter ? ids : null);
     if (!prod.ok && useFilter) prod = await postProducts(env, token, key, page, size, null);
     if (!prod.ok) return;
     const d1 = {
